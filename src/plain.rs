@@ -1,6 +1,6 @@
 //! The `plain` and `dot` output formats. Both count y upwards.
 use crate::{
-    draw::edge,
+    draw::{edge, number},
     parse::{Attrs, Graph, K, Val},
     scene::Scene,
     types::{Layout, Pt},
@@ -9,13 +9,8 @@ use std::fmt::Write;
 
 /// Appends `x` with five significant digits, and at least three decimals in large drawings.
 fn num(out: &mut String, x: f64) {
-    let digits = (4.0 - x.abs().max(1e-9).log10().floor()).clamp(3.0, 9.0);
-    let start = out.len();
-    let _ = write!(out, "{x:.*}", digits as usize);
-    out.truncate(start + out[start..].trim_end_matches('0').trim_end_matches('.').len());
-    if &out[start..] == "-0" {
-        out.replace_range(start.., "0");
-    }
+    let places = 4.0 - x.abs().max(1e-9).log10().floor();
+    number(out, x, places.clamp(3.0, 9.0) as i32);
 }
 
 /// Appends a DOT id, quoted if need be.

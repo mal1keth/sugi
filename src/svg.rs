@@ -1,6 +1,6 @@
 //! SVG output, with the group, class and title structure other dot tools expect.
 use crate::{
-    draw::{Drawn, edge},
+    draw::{Drawn, edge, number},
     parse::{Attrs, K},
     scene::{Label, NodeArt, Scene, edge_names, edge_title, limit, node_names, sub_names},
     shape::{Field, Form, Mark, Rect},
@@ -9,28 +9,8 @@ use crate::{
 };
 use std::{borrow::Cow, fmt::Write};
 
-/// Appends `x` with at most two decimals. By hand, as `write!` takes most of the time otherwise.
 fn num(out: &mut String, x: f64) {
-    let n = (x * 100.0).round() as i64;
-    let mut a = n.unsigned_abs();
-    let mut digits = [b'0'; 24];
-    let mut at = digits.len();
-    let mut places = 0;
-    while places < 3 || a > 0 {
-        if places == 2 {
-            at -= 1;
-            digits[at] = b'.';
-        }
-        at -= 1;
-        digits[at] = b'0' + (a % 10) as u8;
-        a /= 10;
-        places += 1;
-    }
-    if n < 0 {
-        out.push('-');
-    }
-    let text = std::str::from_utf8(&digits[at..]).unwrap_or("0");
-    out.push_str(text.trim_end_matches('0').trim_end_matches('.'));
+    number(out, x, 2);
 }
 
 fn pt(out: &mut String, p: Pt) {

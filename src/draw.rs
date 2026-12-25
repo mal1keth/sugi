@@ -1,4 +1,4 @@
-//! Finishes edges: clips them to nodes and clusters and adds arrowheads.
+//! What the output formats share: numbers, and edges clipped to nodes and given arrowheads.
 use crate::{
     parse::{Attrs, K},
     scene::{Scene, port},
@@ -70,4 +70,28 @@ pub fn edge(s: &Scene, l: &Layout, i: usize, a: &Attrs) -> Option<Drawn> {
         tips[side] = (tip, back);
     }
     Some(Drawn { points, marks, ends: (tips[0], tips[1]) })
+}
+
+/// Appends `x` with at most `places` (1 to 9) decimals. By hand, as `write!` would take most of the time.
+pub fn number(out: &mut String, x: f64, places: i32) {
+    let n = (x * 10f64.powi(places)).round() as i64;
+    let mut a = n.unsigned_abs();
+    let mut digits = [b'0'; 32];
+    let mut at = digits.len();
+    let mut done = 0;
+    while done <= places || a > 0 {
+        if done == places {
+            at -= 1;
+            digits[at] = b'.';
+        }
+        at -= 1;
+        digits[at] = b'0' + (a % 10) as u8;
+        a /= 10;
+        done += 1;
+    }
+    if n < 0 {
+        out.push('-');
+    }
+    let text = std::str::from_utf8(&digits[at..]).unwrap_or("0");
+    out.push_str(text.trim_end_matches('0').trim_end_matches('.'));
 }
