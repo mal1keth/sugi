@@ -26,8 +26,11 @@ const CLUSTER_WEIGHT: i64 = 128;
 /// Least vertical room between layers and between cluster boxes.
 const MIN_GAP: f64 = 8.0;
 
-/// Largest problem that is solved exactly; beyond it rows are swept into place.
-const LIMIT: usize = 100_000;
+/// Largest problem that is solved in full; beyond it rows are swept into place first, and then
+/// long edges stay as straight as that made them.
+const LIMIT: usize = 30_000;
+/// Most blocks to solve for. Beyond that the sweeps have to do.
+const BLOCKS: usize = 60_000;
 
 pub fn place(input: &Input, layers: &Layers) -> Coords {
     place_up_to(LIMIT, input, layers)
@@ -171,49 +174,98 @@ fn columns(limit: usize, input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>
     }
     let mut sweeper = Sweeper::new(n, &arcs, first);
     let mut x = vec![0; n];
-    if n <= limit {
-        exact(&arcs, &mut x);
-    } else {
+    let mut block = leaves(&arcs, &base, &sweeper.terms);
+    if n > limit {
         sweeper.guess(&mut x[..verts]);
         if let Some(order) = order {
             order.repair(&mut x, verts);
             sweeper.relax(&mut x);
         }
+        join_runs(&x[..verts], &sweeper.terms, &mut block);
     }
+    exact(&arcs, &block, &mut x);
     sweeper.balance(&mut x);
     x.iter_mut().zip(&base).for_each(|(x, base)| *x += base);
     let borders = x[verts..].as_chunks().0.iter().map(|&[l, r]| (l as f64, r as f64)).collect();
     (var.iter().map(|&v| x[v as usize] as f64).collect(), borders)
 }
 
-/// Moves `x` to an optimum. Vertices without links cannot change it, but long rows of them slow
-/// the solver down: the arcs before and after are joined, and they are put back afterwards.
-fn exact(arcs: &[Arc], x: &mut [i64]) {
-    let free = |a: &Arc| a.over == 0 && a.under >= HARD;
+/// The variable each variable moves with (perhaps itself), and its distance from that.
+type Block = Vec<(u32, i64)>;
+
+/// Joins leaves of one parent that stand side by side: closing gaps between them never costs.
+fn leaves(arcs: &[Arc], base: &[i64], terms: &Terms) -> Block {
+    let mut block: Block = (0..base.len() as u32).map(|v| (v, 0)).collect();
+    for (a, u, v) in arcs.iter().map(|a| (a, a.u as usize, a.v as usize)) {
+        if let ([s], [t]) = (terms.all(u), terms.all(v))
+            && a.under >= HARD
+            && s.to == t.to
+            && s.off + base[u] == t.off + base[v]
+        {
+            block[v] = block[u];
+        }
+    }
+    block
+}
+
+/// Joins runs of vertices with one link up and one down that are straight in `x`. Not always
+/// optimal, but never worse than `x`, and long edges are most of a large problem.
+fn join_runs(x: &[i64], terms: &Terms, block: &mut Block) {
+    let slim = |v: usize| terms.of(v, UP).len() == 1 && terms.of(v, DOWN).len() == 1;
+    for v in (0..x.len()).filter(|&v| slim(v)) {
+        let t = terms.of(v, UP)[0];
+        let to = t.to as usize;
+        if slim(to) && x[v] == x[to] + t.off {
+            block[v] = (block[to].0, block[to].1 + t.off);
+        }
+    }
+}
+
+/// Moves blocks to an optimum, unless there are too many. Vertices without links cannot change
+/// it, but long rows of them slow the solver down: the arcs before and after are joined, and they
+/// are put back afterwards.
+fn exact(arcs: &[Arc], block: &Block, x: &mut [i64]) {
     // The nearest linked variable on the left and the distance from it, if there is one.
     let mut from = vec![None; x.len()];
-    for a in arcs.iter().filter(|a| !free(a)) {
-        from[a.u as usize] = Some((a.u, 0));
-        from[a.v as usize] = Some((a.v, 0));
+    for a in arcs.iter().filter(|a| a.over > 0 || a.under < HARD) {
+        for v in [block[a.u as usize].0, block[a.v as usize].0] {
+            from[v as usize] = Some((v, 0));
+        }
     }
     let linked: Vec<bool> = from.iter().map(Option::is_some).collect();
-    let mut kept = Vec::with_capacity(arcs.len());
+    if linked.iter().filter(|&&l| l).count() > BLOCKS {
+        return;
+    }
+    let mut kept: Vec<Arc> = Vec::with_capacity(arcs.len());
+    let mut last = vec![usize::MAX; x.len()];
     for a in arcs {
-        let left = from[a.u as usize].map(|(u, len)| (u, len + a.len));
-        if !linked[a.v as usize] {
-            from[a.v as usize] = left;
-        } else if let Some((u, len)) = left {
-            kept.push(Arc { u, len, ..*a });
+        let ((u, du), (v, dv)) = (block[a.u as usize], block[a.v as usize]);
+        let left = from[u as usize].map(|(w, len)| (w, len + a.len + du - dv));
+        if !linked[v as usize] {
+            from[v as usize] = left;
+        } else if let Some((u, len)) = left.filter(|_| u != v) {
+            if a.over == 0 && a.under >= HARD {
+                // Blocks stay neighbours for many rows.
+                match kept.get_mut(last[u as usize]) {
+                    Some(k) if k.v == v => {
+                        k.len = k.len.max(len);
+                        continue;
+                    }
+                    _ => last[u as usize] = kept.len(),
+                }
+            }
+            kept.push(Arc { u, v, len, ..*a });
         }
     }
     let best = solve(x.len(), &kept);
-    for v in (0..x.len()).filter(|&v| linked[v]) {
-        x[v] = best[v];
+    for (x, &(v, d)) in x.iter_mut().zip(block).filter(|(_, b)| linked[b.0 as usize]) {
+        *x = best[v as usize] + d;
     }
-    for a in arcs.iter().filter(|a| !linked[a.v as usize] && from[a.v as usize].is_some()) {
+    let free = |v: u32| block[v as usize].0 == v && !linked[v as usize];
+    for a in arcs.iter().filter(|a| free(a.v) && from[a.v as usize].is_some()) {
         x[a.v as usize] = x[a.u as usize] + a.len;
     }
-    for a in arcs.iter().rev().filter(|a| from[a.u as usize].is_none()) {
+    for a in arcs.iter().rev().filter(|a| free(a.u) && from[a.u as usize].is_none()) {
         x[a.u as usize] = x[a.v as usize] - a.len;
     }
 }
@@ -702,7 +754,7 @@ pub mod tests {
         let low = rank.iter().min().copied().unwrap();
         let mut layers = build(&input, &rank.iter().map(|r| r - low).collect::<Vec<_>>());
         order(&input, &mut layers);
-        let at = place_up_to(if seed % 3 == 0 { 0 } else { LIMIT }, &input, &layers);
+        let at = place_up_to(if seed.is_multiple_of(3) { 0 } else { LIMIT }, &input, &layers);
         (input, layers, at)
     }
 
