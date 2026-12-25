@@ -5,7 +5,7 @@ use std::collections::HashMap;
 type Pt = (f64, f64);
 type Seg = (Pt, Pt);
 
-/// Crossings of one edge pair closer than this are one crossing.
+/// Curves this close run together: hits along such a stretch are one crossing.
 const HAIR: f64 = 0.02;
 /// Edges stop an arrowhead short of a node; meetings this close to a shared end are not crossings.
 const ARROW: f64 = 0.15;
@@ -246,6 +246,27 @@ fn cross((a, b): Seg, (c, d): Seg) -> Option<Pt> {
     Some((a.0 + k * (b.0 - a.0), a.1 + k * (b.1 - a.1)))
 }
 
+/// A crossing of two edges: the other edge, the segment and distance along it on the lower numbered
+/// edge, the segment on the higher one, the point.
+type Hit = (u32, usize, f64, usize, Pt);
+
+/// Whether two curves stay within a hair of each other between consecutive hits.
+fn together(segs: &[Seg], p: &Hit, q: &Hit) -> bool {
+    let mut from = p.4;
+    (p.1..=q.1).all(|s| {
+        let to = if s == q.1 { q.4 } else { segs[s].1 };
+        let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+        from = to;
+        (p.3.min(q.3)..=p.3.max(q.3)).any(|t| {
+            let (a, b) = segs[t];
+            let (ab, am) = ((b.0 - a.0, b.1 - a.1), (mid.0 - a.0, mid.1 - a.1));
+            let along = (ab.0 * am.0 + ab.1 * am.1) / (ab.0 * ab.0 + ab.1 * ab.1).max(1e-18);
+            let k = along.clamp(0.0, 1.0);
+            dist(mid, (a.0 + k * ab.0, a.1 + k * ab.1)) < HAIR
+        })
+    })
+}
+
 /// Counts proper crossings between different edges, and whether the count is an estimate.
 fn crossings(d: &Drawing, bounds: Seg, budget: u64) -> (f64, bool) {
     let mut segs: Vec<Seg> = vec![];
@@ -283,8 +304,7 @@ fn crossings(d: &Drawing, bounds: Seg, budget: u64) -> (f64, bool) {
         step += 1;
     }
     let (mut tests, mut total) = (0, 0u64);
-    let mut hits: Vec<(u32, Pt)> = vec![];
-    let mut kept: Vec<Pt> = vec![];
+    let mut hits: Vec<Hit> = vec![];
     for k in 0..count {
         if tests > budget {
             return (total as f64 / 2.0 * count as f64 / k as f64, true);
@@ -295,14 +315,14 @@ fn crossings(d: &Drawing, bounds: Seg, budget: u64) -> (f64, bool) {
             grid.along(segs[s], &mut |c| {
                 tests += grid.cell(c).len() as u64;
                 for &t in grid.cell(c) {
-                    let o = owner[t as usize];
-                    let t = t as usize;
                     // The same argument order both times gives the same point both times.
-                    if let Some(p) = cross(segs[s.min(t)], segs[s.max(t)])
+                    let (o, t) = (owner[t as usize], t as usize);
+                    let (lower, upper) = (s.min(t), s.max(t));
+                    if let Some(p) = cross(segs[lower], segs[upper])
                         && o != e as u32
                         && grid.at(p) == c
                     {
-                        hits.push((o, p));
+                        hits.push((o, lower, dist(segs[lower].0, p), upper, p));
                     }
                 }
             });
@@ -312,14 +332,13 @@ fn crossings(d: &Drawing, bounds: Seg, budget: u64) -> (f64, bool) {
             let (t, h, _) = d.edges[e];
             let (u, v, _) = d.edges[pair[0].0 as usize];
             let shared = [t, h].map(|n| d.nodes.get(n).filter(|_| n == u || n == v));
-            kept.clear();
-            for &(_, p) in pair {
-                let meeting = shared.iter().flatten().any(|&&n| gap(p, n) < ARROW);
-                if !meeting && kept.iter().all(|&q| dist(p, q) >= HAIR) {
-                    kept.push(p);
+            let mut last = None;
+            for hit in pair {
+                if !shared.iter().flatten().any(|&&n| gap(hit.4, n) < ARROW) {
+                    total += !last.is_some_and(|l| together(&segs, l, hit)) as u64;
+                    last = Some(hit);
                 }
             }
-            total += kept.len() as u64;
         }
     }
     (total as f64 / 2.0, false)
@@ -471,6 +490,16 @@ stop
     }
 
     #[test]
+    fn a_shared_stretch_is_one_crossing() {
+        // `b` weaves around `a` within a hair, leaves it and crosses back.
+        let line = |ys: &[f64]| ys.iter().enumerate().map(|(i, &y)| (i as f64, y)).collect();
+        let a = line(&[0.0; 9]);
+        let b = line(&[1.0, -0.01, 0.01, -0.01, 0.01, -0.01, -1.0, 0.5, 1.0]);
+        let d = Drawing { nodes: vec![], edges: vec![(0, 1, a), (2, 3, b)] };
+        assert_eq!(crossings(&d, ((0.0, -1.0), (8.0, 1.0)), BUDGET), (2.0, false));
+    }
+
+    #[test]
     fn curves() {
         // A quarter circle turns by one right angle.
         let k = 0.5523;
@@ -502,27 +531,27 @@ stop
             let mut brute = 0;
             for (i, a) in d.edges.iter().enumerate() {
                 for b in &d.edges[i + 1..] {
-                    let mut at: Vec<Pt> = vec![];
-                    for (p, q) in a.2.windows(2).map(|w| (w[0], w[1])) {
-                        for (r, s) in b.2.windows(2).map(|w| (w[0], w[1])) {
+                    let segs: Vec<Seg> = [&a.2, &b.2]
+                        .iter()
+                        .flat_map(|l| l.windows(2))
+                        .map(|w| (w[0], w[1]))
+                        .collect();
+                    let mut hits: Vec<Hit> = vec![];
+                    for (i, &(p, q)) in segs[..11].iter().enumerate() {
+                        for (j, &(r, s)) in segs.iter().enumerate().skip(11) {
                             // Solve p + t (q - p) = r + u (s - r).
                             let (ax, ay, bx, by) = (q.0 - p.0, q.1 - p.1, s.0 - r.0, s.1 - r.1);
                             let det = ax * by - ay * bx;
                             let t = ((r.0 - p.0) * by - (r.1 - p.1) * bx) / det;
                             let u = ((r.0 - p.0) * ay - (r.1 - p.1) * ax) / det;
                             if (0.0..1.0).contains(&t) && (0.0..1.0).contains(&u) {
-                                at.push((p.0 + t * ax, p.1 + t * ay));
+                                hits.push((0, i, t, j, (p.0 + t * ax, p.1 + t * ay)));
                             }
                         }
                     }
-                    at.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                    let mut kept: Vec<Pt> = vec![];
-                    for p in at {
-                        if kept.iter().all(|&q| dist(p, q) >= HAIR) {
-                            kept.push(p);
-                        }
-                    }
-                    brute += kept.len();
+                    hits.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    brute += hits.len()
+                        - hits.windows(2).filter(|w| together(&segs, &w[0], &w[1])).count();
                 }
             }
             let far = size + 12.0 * stride;
