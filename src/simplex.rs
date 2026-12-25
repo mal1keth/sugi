@@ -1,10 +1,16 @@
-//! Exact solver behind ranking and x placement.
+//! Exact solver behind ranking and x placement: primal network simplex on the dual circulation.
 //!
-//! Primal-dual: `x` is always feasible, and every arc carries the flow its slack dictates
-//! (`over` when stretched, `-under` when squeezed, anything between when tight). Nodes where flow
-//! does not balance are the ones worth moving; shortest paths over residual arcs say how far.
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+//! Every arc carries a flow in `-under..=over`; at the optimum a stretched arc is at `over`, a
+//! squeezed one at `-under`, and only tight arcs lie between. A spanning tree of tight arcs
+//! defines `x`. A pivot takes an arc whose slack disagrees with its flow, pushes flow around the
+//! cycle it closes in the tree, and swaps it with an arc that blocks. At first every node is a
+//! tree of its own. Every tree arc keeps room for flow towards the root ("strongly feasible"),
+//! which rules out endless pivots that push nothing.
+//!
+//! A pivot costs time in proportion to the subtree it moves, so small problems are cheap per
+//! pivot. Zero flow is feasible, so solved parts put side by side are a feasible start for the
+//! whole: we solve blocks of consecutive nodes, then pairs of blocks, and so on. Callers should
+//! number nodes so that arcs join nearby numbers (say, rank by rank).
 
 /// Penalty on `x[v] - x[u]`: `over` per unit above `len`, `under` per unit below it.
 #[derive(Clone, Copy, Debug)]
@@ -19,208 +25,232 @@ pub struct Arc {
 /// `under` value of a constraint that must hold. Hard arcs must be satisfiable together.
 pub const HARD: i64 = 1 << 40;
 
-/// Arc indices touching each node, as offsets into one array.
-struct Adjacency {
-    first: Vec<u32>,
-    arcs: Vec<u32>,
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone)]
+struct Node {
+    parent: u32,
+    /// Arc to the parent.
+    arc: u32,
+    depth: u32,
+    child: u32,
+    next: u32,
+    prev: u32,
 }
 
-impl Adjacency {
-    fn new(n: usize, arcs: &[Arc]) -> Self {
-        let mut first = vec![0; n + 1];
-        for a in arcs {
-            first[a.u as usize] += 1;
-            first[a.v as usize] += 1;
-        }
-        let mut sum = 0;
-        for f in &mut first {
-            sum += *f;
-            *f = sum;
-        }
-        let mut list = vec![0; sum as usize];
-        for (i, a) in arcs.iter().enumerate() {
-            for w in [a.u, a.v] {
-                first[w as usize] -= 1;
-                list[first[w as usize] as usize] = i as u32;
-            }
-        }
-        Adjacency { first, arcs: list }
-    }
-
-    fn of(&self, v: usize) -> &[u32] {
-        &self.arcs[self.first[v] as usize..self.first[v + 1] as usize]
-    }
+struct Tree {
+    arcs: Vec<Arc>,
+    flow: Vec<i64>,
+    nodes: Vec<Node>,
+    x: Vec<i64>,
+    path: Vec<(u32, u32)>,
+    stack: Vec<u32>,
 }
 
 /// Integer `x` minimising the total penalty, each connected component shifted to start at 0.
 /// `start` is an optional guess; it affects speed, never the optimum.
 pub fn solve(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Vec<i64> {
-    let adj = Adjacency::new(n, arcs);
-    let mut x = start.map_or_else(|| vec![0; n], |s| s.to_vec());
-    satisfy(arcs, &adj, &mut x);
-    minimise(arcs, &adj, &mut x);
-    normalise(arcs, &adj, &mut x);
+    let mut x = optimum(n, arcs, start).x;
+    // Connected components as disjoint sets.
+    let mut set: Vec<usize> = (0..n).collect();
+    fn find(set: &mut [usize], mut v: usize) -> usize {
+        while set[v] != v {
+            set[v] = set[set[v]];
+            v = set[v];
+        }
+        v
+    }
+    for a in arcs {
+        let (u, v) = (find(&mut set, a.u as usize), find(&mut set, a.v as usize));
+        set[u.max(v)] = u.min(v);
+    }
+    let mut min = vec![i64::MAX; n];
+    for v in 0..n {
+        set[v] = find(&mut set, v);
+        min[set[v]] = min[set[v]].min(x[v]);
+    }
+    for v in 0..n {
+        x[v] -= min[set[v]];
+    }
     x
 }
 
-/// Pushes nodes up until every hard arc holds, visiting them in topological order.
-fn satisfy(arcs: &[Arc], adj: &Adjacency, x: &mut [i64]) {
-    let n = x.len();
-    let hard = |i: u32| arcs[i as usize].under >= HARD && arcs[i as usize].u != arcs[i as usize].v;
-    let mut waiting = vec![0u32; n];
-    for a in arcs.iter().filter(|a| a.under >= HARD && a.u != a.v) {
-        waiting[a.v as usize] += 1;
+fn optimum(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Tree {
+    // Halving stops at blocks of 16 nodes.
+    let level = |a: &Arc| (32 - (a.u ^ a.v).leading_zeros()).max(4);
+    // Blocks in post order: a block's arcs follow those of its halves.
+    let block = |a: &Arc| ((a.u as u64 | ((1u64 << level(a)) - 1)), level(a));
+    let mut arcs: Vec<Arc> = arcs.iter().filter(|a| a.u != a.v).copied().collect();
+    arcs.sort_by_key(block);
+    let mut t = Tree {
+        flow: vec![0; arcs.len()],
+        arcs,
+        nodes: vec![
+            Node { parent: NONE, arc: NONE, depth: 0, child: NONE, next: NONE, prev: NONE };
+            n
+        ],
+        x: start.map_or_else(|| vec![0; n], |s| s.to_vec()),
+        path: Vec::new(),
+        stack: Vec::new(),
+    };
+    let mut from = 0;
+    while from < t.arcs.len() {
+        let (last, level) = block(&t.arcs[from]);
+        let to = from + t.arcs[from..].partition_point(|a| block(a) == (last, level));
+        let first = (last + 1 - (1 << level)) as u32;
+        let start = t.arcs[..to].partition_point(|a| a.u.max(a.v) < first);
+        t.optimise(start, to);
+        from = to;
     }
-    let mut queue: VecDeque<usize> = (0..n).filter(|&v| waiting[v] == 0).collect();
-    let mut at = 0;
-    while at < queue.len() {
-        let u = queue[at];
-        at += 1;
-        for &i in adj.of(u).iter().filter(|&&i| hard(i) && arcs[i as usize].u as usize == u) {
-            let v = arcs[i as usize].v as usize;
-            waiting[v] -= 1;
-            if waiting[v] == 0 {
-                queue.push_back(v);
-            }
-        }
-    }
-    queue.extend((0..n).filter(|&v| waiting[v] > 0));
-    let mut queued = vec![true; n];
-    while let Some(u) = queue.pop_front() {
-        queued[u] = false;
-        for &i in adj.of(u).iter().filter(|&&i| hard(i)) {
-            let a = arcs[i as usize];
-            let v = a.v as usize;
-            if a.u as usize == u && x[v] < x[u] + a.len {
-                x[v] = x[u] + a.len;
-                if !queued[v] {
-                    queued[v] = true;
-                    queue.push_back(v);
-                }
-            }
-        }
-    }
+    t
 }
 
-/// Moves `x` to an optimum and returns the flow that proves it.
-fn minimise(arcs: &[Arc], adj: &Adjacency, x: &mut [i64]) -> Vec<i64> {
-    let n = x.len();
-    let mut excess = vec![0i64; n];
-    let mut flow: Vec<i64> = arcs
-        .iter()
-        .map(|a| {
-            let slack = x[a.v as usize] - x[a.u as usize] - a.len;
-            let f = if slack > 0 { a.over } else { slack.signum() * a.under };
-            excess[a.v as usize] += f;
-            excess[a.u as usize] -= f;
-            f
-        })
-        .collect();
-    // Shortest path state; `via` is the arc a node was reached by.
-    let mut dist = vec![i64::MAX; n];
-    let mut via = vec![0u32; n];
-    let mut heap = BinaryHeap::new();
-    let mut seen: Vec<usize> = Vec::new();
-    for source in 0..n {
-        while excess[source] > 0 {
-            dist[source] = 0;
-            seen.push(source);
-            heap.push(Reverse((0, source)));
-            let mut found = None;
-            while let Some(Reverse((d, u))) = heap.pop() {
-                if d > dist[u] {
-                    continue;
+impl Tree {
+    fn slack(&self, i: usize) -> i64 {
+        let a = &self.arcs[i];
+        self.x[a.v as usize] - self.x[a.u as usize] - a.len
+    }
+
+    /// Pivots until all of `arcs[from..to]` agree with their slack.
+    fn optimise(&mut self, from: usize, to: usize) {
+        let block = (to - from).isqrt() + 10;
+        let mut at = from;
+        let mut clean = 0;
+        while clean < to - from {
+            // The worst arc of the next few that hold any.
+            let (mut worst, mut enter) = (0, 0);
+            for _ in 0..block {
+                let s = self.slack(at);
+                let (a, f) = (&self.arcs[at], self.flow[at]);
+                if s.abs() > worst && if s > 0 { f < a.over } else { f > -a.under } {
+                    (worst, enter) = (s.abs(), at);
                 }
-                if excess[u] < 0 {
-                    found = Some((d, u));
-                    break;
-                }
-                for &i in adj.of(u) {
-                    let (a, f) = (arcs[i as usize], flow[i as usize]);
-                    let slack = x[a.v as usize] - x[a.u as usize] - a.len;
-                    let (w, cost) = if a.u as usize == u {
-                        if f == a.over {
-                            continue;
-                        }
-                        (a.v as usize, -slack)
-                    } else {
-                        if f == -a.under {
-                            continue;
-                        }
-                        (a.u as usize, slack)
-                    };
-                    if d + cost < dist[w] {
-                        if dist[w] == i64::MAX {
-                            seen.push(w);
-                        }
-                        dist[w] = d + cost;
-                        via[w] = i;
-                        heap.push(Reverse((d + cost, w)));
-                    }
+                at += 1;
+                if at == to {
+                    at = from;
                 }
             }
-            heap.clear();
-            let Some((total, target)) = found else { break };
-            for w in seen.drain(..) {
-                x[w] -= (total - dist[w]).max(0);
-                dist[w] = i64::MAX;
+            if worst > 0 {
+                self.pivot(enter);
+                clean = 0;
+            } else {
+                clean += block;
             }
-            // Walk back once for the bottleneck, once to push.
-            let mut push = excess[source].min(-excess[target]);
-            for apply in [false, true] {
-                let mut w = target;
-                while w != source {
-                    let i = via[w] as usize;
-                    let a = arcs[i];
-                    if a.v as usize == w {
-                        if apply {
-                            flow[i] += push;
-                        } else {
-                            push = push.min(a.over - flow[i]);
-                        }
-                        w = a.u as usize;
-                    } else {
-                        if apply {
-                            flow[i] -= push;
-                        } else {
-                            push = push.min(flow[i] + a.under);
-                        }
-                        w = a.v as usize;
-                    }
-                }
-            }
-            excess[source] -= push;
-            excess[target] += push;
         }
     }
-    flow
-}
 
-/// Shifts every connected component so that its smallest value is 0.
-fn normalise(arcs: &[Arc], adj: &Adjacency, x: &mut [i64]) {
-    let mut done = vec![false; x.len()];
-    let mut part = Vec::new();
-    for root in 0..x.len() {
-        if done[root] {
-            continue;
+    /// Room on the tree arc above `v` for flow towards (`up`) or from the parent.
+    fn room(&self, v: u32, up: bool) -> i64 {
+        let i = self.nodes[v as usize].arc as usize;
+        let a = &self.arcs[i];
+        if (a.u == v) == up { a.over - self.flow[i] } else { self.flow[i] + a.under }
+    }
+
+    fn push(&mut self, v: u32, up: bool, amount: i64) -> u32 {
+        let node = &self.nodes[v as usize];
+        let i = node.arc as usize;
+        self.flow[i] += if (self.arcs[i].u == v) == up { amount } else { -amount };
+        node.parent
+    }
+
+    fn pivot(&mut self, enter: usize) {
+        let a = self.arcs[enter];
+        let forward = self.slack(enter) > 0;
+        let f = self.flow[enter];
+        let (tail, head, mut amount) =
+            if forward { (a.u, a.v, a.over - f) } else { (a.v, a.u, f + a.under) };
+        // Climb from both ends to where they meet. Of the arcs that block, the last one on the
+        // way from there through `tail` and `head` leaves: this keeps the tree strongly feasible.
+        let (mut p, mut q) = (tail, head);
+        let mut leave = None;
+        while p != q {
+            if self.nodes[p as usize].depth + self.nodes[q as usize].depth == 0 {
+                // Two trees: no flow can pass, so the tail's side changes over.
+                if amount > 0 {
+                    leave = Some((p, tail, head));
+                    amount = 0;
+                }
+                break;
+            }
+            if self.nodes[p as usize].depth >= self.nodes[q as usize].depth {
+                let room = self.room(p, false);
+                if room < amount {
+                    amount = room;
+                    leave = Some((p, tail, head));
+                }
+                p = self.nodes[p as usize].parent;
+            } else {
+                let room = self.room(q, true);
+                if room <= amount {
+                    amount = room;
+                    leave = Some((q, head, tail));
+                }
+                q = self.nodes[q as usize].parent;
+            }
         }
-        done[root] = true;
-        part.push(root);
-        let mut at = 0;
-        while at < part.len() {
-            for &i in adj.of(part[at]) {
-                for w in [arcs[i as usize].u as usize, arcs[i as usize].v as usize] {
-                    if !done[w] {
-                        done[w] = true;
-                        part.push(w);
-                    }
+        if amount > 0 {
+            self.flow[enter] += if forward { amount } else { -amount };
+            let (top, mut p, mut q) = (p, tail, head);
+            while p != top {
+                p = self.push(p, false, amount);
+            }
+            while q != top {
+                q = self.push(q, true, amount);
+            }
+        }
+        if let Some((cut, inner, outer)) = leave {
+            self.hang(inner, outer, enter, cut);
+        }
+    }
+
+    fn link(&mut self, v: u32, parent: u32, arc: u32) {
+        let next = std::mem::replace(&mut self.nodes[parent as usize].child, v);
+        if next != NONE {
+            self.nodes[next as usize].prev = v;
+        }
+        let node = &mut self.nodes[v as usize];
+        (node.parent, node.arc, node.next, node.prev) = (parent, arc, next, NONE);
+    }
+
+    /// Hangs the subtree of `cut` (or the whole tree) from `outer` by its node `inner`, moving it
+    /// so that `arc` is tight.
+    fn hang(&mut self, inner: u32, outer: u32, arc: usize, cut: u32) {
+        let shift = if self.arcs[arc].v == inner { -self.slack(arc) } else { self.slack(arc) };
+        self.path.clear();
+        let mut v = inner;
+        while v != NONE {
+            let Node { parent, arc, next, prev, .. } = self.nodes[v as usize];
+            self.path.push((v, arc));
+            if parent != NONE {
+                if prev == NONE {
+                    self.nodes[parent as usize].child = next;
+                } else {
+                    self.nodes[prev as usize].next = next;
+                }
+                if next != NONE {
+                    self.nodes[next as usize].prev = prev;
                 }
             }
-            at += 1;
+            if v == cut {
+                break;
+            }
+            v = parent;
         }
-        let min = part.iter().map(|&v| x[v]).min().unwrap_or(0);
-        for v in part.drain(..) {
-            x[v] -= min;
+        self.link(inner, outer, arc as u32);
+        for k in 1..self.path.len() {
+            self.link(self.path[k].0, self.path[k - 1].0, self.path[k - 1].1);
+        }
+        self.stack.push(inner);
+        while let Some(v) = self.stack.pop() {
+            self.x[v as usize] += shift;
+            let depth = self.nodes[self.nodes[v as usize].parent as usize].depth + 1;
+            let node = &mut self.nodes[v as usize];
+            node.depth = depth;
+            let mut child = node.child;
+            while child != NONE {
+                self.stack.push(child);
+                child = self.nodes[child as usize].next;
+            }
         }
     }
 }
@@ -250,10 +280,7 @@ mod tests {
 
     /// Solves and proves optimality: a balanced flow within bounds whose value equals the cost.
     fn check(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> i64 {
-        let adj = Adjacency::new(n, arcs);
-        let mut x = start.map_or_else(|| vec![0; n], |s| s.to_vec());
-        satisfy(arcs, &adj, &mut x);
-        let flow = minimise(arcs, &adj, &mut x);
+        let Tree { x, flow, arcs, .. } = optimum(n, arcs, start);
         let mut excess = vec![0; n];
         for (a, f) in arcs.iter().zip(&flow) {
             assert!(-a.under <= *f && *f <= a.over);
@@ -261,9 +288,9 @@ mod tests {
             excess[a.v as usize] += f;
         }
         assert!(excess.iter().all(|&e| e == 0));
-        let c = cost(arcs, &x);
+        let c = cost(&arcs, &x);
         assert_eq!(c, arcs.iter().zip(&flow).map(|(a, f)| -a.len * f).sum::<i64>());
-        assert_eq!(c, cost(arcs, &solve(n, arcs, start)));
+        assert_eq!(c, cost(&arcs, &solve(n, &arcs, start)));
         c
     }
 
