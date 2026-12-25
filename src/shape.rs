@@ -197,8 +197,13 @@ fn split(c: &[Pt], t: f64) -> [Pt; 4] {
     [c[0], a, e, mix(e, f, t)]
 }
 
-/// Cuts the curve where it last enters the area holding its end. Unchanged if never outside.
-pub fn clip_end(curve: &mut Vec<Pt>, inside: impl Fn(Pt) -> bool) {
+/// Cuts one end of the curve where it leaves the area holding that end, if it ever does.
+pub fn clip(curve: &mut Vec<Pt>, start: bool, inside: impl Fn(Pt) -> bool) {
+    if start {
+        curve.reverse();
+        clip(curve, false, inside);
+        return curve.reverse();
+    }
     if !curve.last().is_some_and(|&p| inside(p)) {
         return;
     }
@@ -213,12 +218,6 @@ pub fn clip_end(curve: &mut Vec<Pt>, inside: impl Fn(Pt) -> bool) {
             return;
         }
     }
-}
-
-pub fn clip_start(curve: &mut Vec<Pt>, inside: impl Fn(Pt) -> bool) {
-    curve.reverse();
-    clip_end(curve, inside);
-    curve.reverse();
 }
 
 /// A piece of an arrowhead.

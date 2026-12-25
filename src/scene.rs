@@ -5,6 +5,7 @@ use crate::{
     text::{Font, Text},
     types::*,
 };
+use std::collections::HashMap;
 
 pub enum Label<'g> {
     Text(Text<'g>),
@@ -25,6 +26,8 @@ pub struct Scene<'g> {
     pub edge_labels: Vec<Option<Text<'g>>>,
     /// Subgraph and label of each cluster.
     pub clusters: Vec<(usize, Option<Text<'g>>)>,
+    /// For `lhead` and `ltail`; empty unless `compound` is set.
+    pub cluster_names: HashMap<&'g str, usize>,
     pub label: Option<Text<'g>>,
     pub dir: Dir,
 }
@@ -130,9 +133,22 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
         edge_labels.push(text);
     }
 
-    let mut scene = Scene { g, input, nodes, edge_labels, clusters: vec![], label: None, dir };
+    let mut scene = Scene {
+        g,
+        input,
+        nodes,
+        edge_labels,
+        clusters: vec![],
+        cluster_names: HashMap::new(),
+        label: None,
+        dir,
+    };
     scene.label = label(root.val(K::label), Font::new(&root), &sub_names(g, 0));
     scene.add_subgraphs();
+    if root.flag(K::compound, false) {
+        let names = scene.clusters.iter().enumerate().map(|(c, x)| (&*g.subs[x.0].name, c));
+        scene.cluster_names = names.collect();
+    }
     scene
 }
 
