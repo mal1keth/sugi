@@ -3,7 +3,10 @@
 Draws directed graphs in layers, like the `dot` program of Graphviz, and reads the same language.
 Written from scratch in Rust with no dependencies; it contains no Graphviz code.
 
-Benchmarks: to be added.
+On 37 benchmark graphs that Graphviz 16.1.3 finishes, sugi is 26 times faster on geometric mean (2.9
+to 880 times). On the 29 of those whose drawings can be scored, the median drawing has 41% fewer
+edge crossings, and none has more. Another 25 graphs take Graphviz over about 2 minutes; sugi needs
+0.2 to 5.6 seconds. See [the table](bench/RESULTS.md), and [what is left to do](TODO.md).
 
 ## Install
 
