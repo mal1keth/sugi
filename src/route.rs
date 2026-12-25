@@ -54,7 +54,7 @@ pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<
 }
 
 /// Distance between `n` parallel edges.
-pub fn fan(input: &Input, n: usize) -> f64 {
+fn fan(input: &Input, n: usize) -> f64 {
     input.nodesep / 2.0 / (1.0 + n as f64 / 16.0)
 }
 

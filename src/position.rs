@@ -5,7 +5,6 @@
 //! contribute a left and a right border.
 use crate::{
     layers::halved,
-    route::fan,
     simplex::{Arc, HARD, solve},
     types::{Input, Kind, Layers, Pt},
 };
@@ -94,7 +93,7 @@ fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<f64>, Vec<Span>, Ve
     let ranksep = if halved(input) { input.ranksep / 2.0 } else { input.ranksep };
     let mut y: Vec<f64> = above.first().copied().into_iter().collect();
     for r in 1..half.len() {
-        let sep = ranksep * f64::from(layers.gaps.get(r - 1).map_or(1, |g| *g).max(1));
+        let sep = ranksep * f64::from(layers.gaps[r - 1]);
         let nodes = half[r - 1] + sep.max(MIN_GAP) + half[r];
         y.push(y[r - 1] + nodes.max(below[r - 1] + MIN_GAP + above[r]));
     }
@@ -355,16 +354,6 @@ fn constraints(
     let verts = &layers.verts;
     let left = |c: u32| verts.len() as u32 + 2 * c;
     let right = |c: u32| left(c) + 1;
-    // Parallel edges are drawn side by side.
-    let mut spread = vec![0.0; verts.len()];
-    for l in layers.links.iter().filter(|l| l.count > 1) {
-        let extra = fan(input, l.count as usize) * f64::from(l.count - 1) / 2.0;
-        for v in [l.upper, l.lower] {
-            if matches!(verts[v as usize].kind, Kind::Bend(_)) {
-                spread[v as usize] = extra;
-            }
-        }
-    }
     let mut arcs = Vec::with_capacity(verts.len() + layers.links.len());
     let mut apart = |u: u32, v: u32, len: f64| {
         let len = len.ceil() as i64;
@@ -382,7 +371,7 @@ fn constraints(
             let next = rank.get(i).map(|&v| v as usize);
             let mut b = next.map(|v| {
                 let home = verts[v].cluster.filter(|_| clusters);
-                (var[v], verts[v].left + spread[v], home)
+                (var[v], verts[v].left, home)
             });
             // Climb out of clusters until both sides share one. Parents have lower numbers.
             loop {
@@ -410,11 +399,7 @@ fn constraints(
             }
             if let Some(v) = next {
                 least.push(base);
-                a = Some((
-                    var[v],
-                    verts[v].right + spread[v],
-                    verts[v].cluster.filter(|_| clusters),
-                ));
+                a = Some((var[v], verts[v].right, verts[v].cluster.filter(|_| clusters)));
             }
             slim = !node;
         }
