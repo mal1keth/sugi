@@ -131,6 +131,13 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
 
     let nodes: Vec<_> = (0..g.nodes.len()).map(|n| node(g, n, dir)).collect();
     input.nodes = nodes.iter().map(|n| dir.size_in(n.size)).collect();
+    // Either way up, as `rankdir` may turn the node.
+    let corners = [(0.3, 0.4), (0.4, 0.3)].map(|(x, y)| [(x, y), (-x, y), (x, -y), (-x, -y)]);
+    let round = |n: &NodeArt| {
+        let (w, h) = n.size;
+        corners.iter().flatten().all(|c| !n.shape.contains(n.size, (c.0 * w, c.1 * h)))
+    };
+    input.round = nodes.iter().map(round).collect();
     let mut edge_labels = Vec::with_capacity(g.edges.len());
     for (i, e) in g.edges.iter().enumerate() {
         let a = g.attrs(e.attrs);

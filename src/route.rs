@@ -5,7 +5,7 @@
 //! by cubics that are functions of y, which makes staying inside the gates cheap to check.
 use crate::{
     position::Coords,
-    types::{Input, Kind, Layers, Port, Pt, Splines},
+    types::{Input, Kind, Layers, Port, Pt, Splines, Vertex},
 };
 use std::collections::VecDeque;
 
@@ -32,9 +32,9 @@ pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<
     };
     let mut edges: Vec<usize> = (0..curves.len()).filter(|&e| !paths[e].is_empty()).collect();
     edges.sort_by_key(|&e| key(e));
-    let (free, solid) = surroundings(layers, at);
+    let view = View::new(input, layers, at);
     let slots = slots(layers);
-    let mut router = Router { input, layers, at, free, solid, slots, gates: vec![], out: vec![] };
+    let mut router = Router { input, layers, at, view, slots, gates: vec![], out: vec![] };
     for group in edges.chunk_by(|&a, &b| key(a) == key(b)) {
         let mut reach = 0.0;
         for (i, &e) in group.iter().enumerate() {
@@ -87,68 +87,123 @@ fn slots(layers: &Layers) -> Vec<[Slot; 2]> {
     slots
 }
 
-/// For each vertex the free interval around it on its layer, and the number of nodes and labels
-/// there up to and including it.
-fn surroundings(layers: &Layers, at: &Coords) -> (Vec<(f64, f64)>, Vec<u32>) {
-    let mut free = vec![(f64::NEG_INFINITY, f64::INFINITY); layers.verts.len()];
-    let mut solid = vec![0; free.len()];
-    for row in &layers.ranks {
-        walls(layers, at, 1.0, row.iter(), |v, x| free[v].0 = x);
-        walls(layers, at, -1.0, row.iter().rev(), |v, x| free[v].1 = -x);
-        let mut n = 0;
-        for &v in row {
-            n += u32::from(matches!(layers.verts[v as usize].kind, Kind::Node(_) | Kind::Label(_)));
-            solid[v as usize] = n;
-        }
-    }
-    (free, solid)
+/// Nothing in sight, and a cluster border, which is as tall as its layer.
+const OPEN: u32 = u32::MAX;
+const BORDER: u32 = u32::MAX - 1;
+
+/// What each vertex sees on its layer, to the left and to the right.
+struct View {
+    /// Half the height of nodes and labels.
+    tall: Vec<f64>,
+    /// Nodes with empty corners.
+    round: Vec<bool>,
+    /// How far it can see at its centre line, and what is there.
+    free: Vec<(f64, f64)>,
+    near: [Vec<u32>; 2],
+    /// The first thing beyond a node or label that is taller than it.
+    taller: [Vec<u32>; 2],
+    /// Number of nodes and labels up to and including it.
+    solid: Vec<u32>,
 }
 
-/// Reports how far each vertex of a row can see against the scan direction, `s` times x.
-/// Bends do not block the view, but each keeps its distance so that edges stay apart.
-fn walls<'a>(
-    layers: &Layers,
-    at: &Coords,
-    s: f64,
-    row: impl Iterator<Item = &'a u32>,
-    mut set: impl FnMut(usize, f64),
-) {
-    let mut wall = f64::NEG_INFINITY;
-    let mut last = None;
-    let border = |c: u32, side: f64| {
-        let (a, b) = at.clusters[c as usize];
-        s * if s * side > 0.0 { b.0 } else { a.0 }
-    };
-    for v in row.map(|&v| v as usize) {
-        let vert = &layers.verts[v];
-        let x = s * at.verts[v].0;
-        let (near, far) = if s > 0.0 { (vert.left, vert.right) } else { (vert.right, vert.left) };
-        // Borders of the clusters left behind and entered.
-        let mut c = vert.cluster;
-        while last != c {
-            let out = last > c;
-            let side = if out { &mut last } else { &mut c };
-            let Some(k) = *side else { break };
-            wall = wall.max(border(k, if out { 1.0 } else { -1.0 }) + CLEAR);
-            *side = at.parents[k as usize];
+impl View {
+    fn new(input: &Input, layers: &Layers, at: &Coords) -> View {
+        let n = layers.verts.len();
+        let tall = layers.verts.iter().map(|v| match v.kind {
+            Kind::Node(i) => input.nodes[i as usize].1 / 2.0,
+            Kind::Label(e) => input.edges[e as usize].label.map_or(0.0, |l| l.1 / 2.0),
+            _ => 0.0,
+        });
+        // Self-loops fill the corners.
+        let round = |v: &Vertex| match v.kind {
+            Kind::Node(i) => input.round.get(i as usize).is_some_and(|&r| r) && v.left == v.right,
+            _ => false,
+        };
+        let mut view = View {
+            tall: tall.collect(),
+            round: layers.verts.iter().map(round).collect(),
+            free: vec![(f64::NEG_INFINITY, f64::INFINITY); n],
+            near: [vec![OPEN; n], vec![OPEN; n]],
+            taller: [vec![OPEN; n], vec![OPEN; n]],
+            solid: vec![0; n],
+        };
+        let mut stack = Vec::new();
+        for row in &layers.ranks {
+            view.scan(layers, at, 0, row.iter(), &mut stack);
+            view.scan(layers, at, 1, row.iter().rev(), &mut stack);
+            let mut n = 0;
+            for &v in row {
+                let kind = layers.verts[v as usize].kind;
+                n += u32::from(matches!(kind, Kind::Node(_) | Kind::Label(_)));
+                view.solid[v as usize] = n;
+            }
         }
-        last = vert.cluster;
-        match vert.kind {
-            Kind::Spine(_) => {}
-            Kind::Bend(_) => {
-                wall = wall.min(x);
-                set(v, wall);
-                wall += CLEAR;
+        view
+    }
+
+    /// Looks back along a row for each of its vertices. Bends do not block the view, but each
+    /// keeps its distance so that edges stay apart.
+    fn scan<'a>(
+        &mut self,
+        layers: &Layers,
+        at: &Coords,
+        side: usize,
+        row: impl Iterator<Item = &'a u32>,
+        stack: &mut Vec<u32>,
+    ) {
+        // Mirrored when looking right, so that the scan always goes up.
+        let s = if side == 0 { 1.0 } else { -1.0 };
+        let mut wall = f64::NEG_INFINITY;
+        let mut last = None;
+        // Nodes and labels passed, without those behind a taller one.
+        stack.clear();
+        for v in row.map(|&v| v as usize) {
+            let vert = &layers.verts[v];
+            let x = s * at.verts[v].0;
+            let (near, far) =
+                if side == 0 { (vert.left, vert.right) } else { (vert.right, vert.left) };
+            // Borders of the clusters left behind and entered.
+            let mut c = vert.cluster;
+            while last != c {
+                let out = last > c;
+                let climb = if out { &mut last } else { &mut c };
+                let Some(k) = *climb else { break };
+                let (a, b) = at.clusters[k as usize];
+                let border = if out == (side == 0) { b.0 } else { a.0 };
+                wall = wall.max(s * border + CLEAR);
+                stack.clear();
+                stack.push(BORDER);
+                *climb = at.parents[k as usize];
             }
-            Kind::Node(_) => {
-                set(v, wall.min(x - near));
-                wall = x + far + CLEAR;
+            last = vert.cluster;
+            let mut see =
+                |x: f64| *if side == 0 { &mut self.free[v].0 } else { &mut self.free[v].1 } = s * x;
+            self.near[side][v] = stack.last().copied().unwrap_or(OPEN);
+            match vert.kind {
+                Kind::Spine(_) => continue,
+                Kind::Bend(_) => {
+                    wall = wall.min(x);
+                    see(wall);
+                    wall += CLEAR;
+                    continue;
+                }
+                Kind::Node(_) => see(wall.min(x - near)),
+                // An edge keeps to one side of its own label.
+                Kind::Label(_) if near > far => {
+                    see(x);
+                    self.near[side][v] = v as u32;
+                }
+                Kind::Label(_) => see(wall.min(x)),
             }
-            // An edge keeps to one side of its own label.
-            Kind::Label(_) => {
-                set(v, if near > far { x } else { wall.min(x) });
-                wall = x + far + CLEAR;
+            wall = x + far + CLEAR;
+            while stack
+                .last()
+                .is_some_and(|&w| w != BORDER && self.tall[w as usize] <= self.tall[v])
+            {
+                stack.pop();
             }
+            self.taller[side][v] = stack.last().copied().unwrap_or(OPEN);
+            stack.push(v as u32);
         }
     }
 }
@@ -157,8 +212,7 @@ struct Router<'a> {
     input: &'a Input,
     layers: &'a Layers,
     at: &'a Coords,
-    free: Vec<(f64, f64)>,
-    solid: Vec<u32>,
+    view: View,
     slots: Vec<[Slot; 2]>,
     gates: Vec<Gate>,
     out: Vec<Pt>,
@@ -191,6 +245,75 @@ impl Router<'_> {
         }
     }
 
+    /// Adds the free space around `v` between two heights, which gets wider with the distance from
+    /// its centre line as shorter neighbours end.
+    fn gate(&mut self, v: u32, from: f64, to: f64, (i, n): Slot, step: f64) {
+        let (view, verts, v) = (&self.view, &self.at.verts, v as usize);
+        let band = self.at.bands[self.layers.verts[v].rank as usize].1 - verts[v].1;
+        let (left, right) = view.free[v];
+        let step = step.min((right - left) / 2.0 / n as f64);
+        let edge = |side: usize, w: u32| match (side, &self.layers.verts[w as usize]) {
+            (0, vert) => verts[w as usize].0 + vert.right,
+            (_, vert) => verts[w as usize].0 - vert.left,
+        };
+        let mut by = [view.near[0][v], view.near[1][v]];
+        let mut x = [left, right];
+        // Its own label is no measure for the distance to what is beyond.
+        let gap = [CLEAR, -CLEAR];
+        let gap = [0, 1].map(|k| match by[k] {
+            w if w < BORDER && w as usize != v => x[k] - edge(k, w),
+            _ => gap[k],
+        });
+        // Round neighbours end in two steps, others in one.
+        let mut corner = by.map(|w| w < BORDER && view.round[w as usize]);
+        let top = |w: u32, corner: bool| match w {
+            OPEN | BORDER => f64::INFINITY,
+            w if corner => view.tall[w as usize] * 0.8,
+            w => view.tall[w as usize] + CLEAR,
+        };
+        let first = self.gates.len();
+        let mut below = 0.0;
+        for more in (0..6).rev() {
+            let height = top(by[0], corner[0]).min(top(by[1], corner[1])).min(band);
+            let height = if more > 0 { height } else { band };
+            let (left, right) = (x[0] + step * i as f64, x[1] - step * (n - 1 - i) as f64);
+            let mut add = |top: f64, bottom: f64| {
+                let (top, bottom) = (top.max(from), bottom.min(to));
+                if top <= bottom && (left.is_finite() || right.is_finite()) {
+                    self.gates.push(Gate { top, bottom, left, right });
+                }
+            };
+            let y = verts[v].1;
+            if below == 0.0 {
+                add(y - height, y + height);
+            } else {
+                add(y - height, y - below);
+                add(y + below, y + height);
+            }
+            if height >= band {
+                break;
+            }
+            below = height;
+            for k in 0..2 {
+                while top(by[k], corner[k]) <= height {
+                    if corner[k] {
+                        corner[k] = false;
+                        x[k] += [-0.4, 0.4][k] * self.size(by[k]).0 / 2.0;
+                        continue;
+                    }
+                    by[k] = view.taller[k][by[k] as usize];
+                    corner[k] = by[k] < BORDER && view.round[by[k] as usize];
+                    x[k] = match by[k] {
+                        OPEN => [f64::NEG_INFINITY, f64::INFINITY][k],
+                        BORDER => x[k],
+                        w => edge(k, w) + gap[k],
+                    };
+                }
+            }
+        }
+        self.gates[first..].sort_by(|a, b| a.top.total_cmp(&b.top));
+    }
+
     /// The `i`th of `n` parallel edges between different layers.
     fn down(&mut self, e: usize, path: &[u32], (i, n): Slot) {
         let edge = &self.input.edges[e];
@@ -204,22 +327,14 @@ impl Router<'_> {
         self.out.extend(lead);
 
         self.gates.clear();
-        let mut gate = |v: u32, top: f64, bottom: f64, (i, n): Slot, step: f64| {
-            let (mut left, mut right) = self.free[v as usize];
-            if left.is_finite() || right.is_finite() {
-                let step = step.min((right - left) / 2.0 / n as f64);
-                left += step * i as f64;
-                right -= step * (n - 1 - i) as f64;
-                self.gates.push(Gate { top, bottom, left, right });
-            }
-        };
-        let band = |v: u32| self.at.bands[self.layers.verts[v as usize].rank as usize];
         let [first, last] = self.slots[e];
-        gate(top, start.1, band(top).1, first, CLEAR);
+        let band = |v: u32| self.at.bands[self.layers.verts[v as usize].rank as usize];
+        let (after, before) = (band(top).1, band(bottom).0);
+        self.gate(top, start.1, after, first, CLEAR);
         for &v in &path[1..path.len() - 1] {
-            gate(v, band(v).0, band(v).1, (i, n), fan(self.input, n));
+            self.gate(v, f64::NEG_INFINITY, f64::INFINITY, (i, n), fan(self.input, n));
         }
-        gate(bottom, band(bottom).0, end.1, last, CLEAR);
+        self.gate(bottom, before, end.1, last, CLEAR);
 
         if self.out.is_empty() {
             self.out.push(start);
@@ -229,7 +344,10 @@ impl Router<'_> {
         } else if self.input.splines == Splines::Ortho {
             self.steps(end, e);
         } else {
-            let knots = taut(start, end, &self.gates);
+            let direct = slope(start, end);
+            let free = [enter, exit].iter().flatten().next().is_none();
+            let straight = free && self.clear((start, direct), (end, direct), 0, CLEAR * 0.75);
+            let knots = if straight { vec![start, end] } else { taut(start, end, &self.gates) };
             if self.input.splines == Splines::Polyline {
                 knots[1..].iter().for_each(|&k| self.line(k));
             } else {
@@ -253,7 +371,7 @@ impl Router<'_> {
             return (vec![], p, Some(dx / dy.abs().max(0.1) * s));
         }
         let turn = if dx != 0.0 { dx.signum() } else { (toward - p.0).signum() };
-        let ((left, right), x) = (self.free[v as usize], self.at.verts[v as usize].0);
+        let ((left, right), x) = (self.view.free[v as usize], self.at.verts[v as usize].0);
         let edge = x + turn * self.size(v).0 / 2.0;
         let room = if turn > 0.0 { right - edge } else { edge - left };
         let lane = edge + turn * (room / 2.0).clamp(1.0, self.input.nodesep / 2.0);
@@ -276,7 +394,7 @@ impl Router<'_> {
         let edge = &self.input.edges[e];
         let (a, b) = (self.port(path[0], &edge.tail_port), self.port(path[1], &edge.head_port));
         let (u, v) = (path[0] as usize, path[1] as usize);
-        let between = self.solid[u].abs_diff(self.solid[v]);
+        let between = self.view.solid[u].abs_diff(self.view.solid[v]);
         let faces = |p: &Port, s: f64| p.side.is_some_and(|d| d.1 * s > 0.5);
         let under = faces(&edge.tail_port, 1.0) && faces(&edge.head_port, 1.0);
         self.out.push(a);
@@ -303,7 +421,7 @@ impl Router<'_> {
         };
         let (left, right) = if a.0 < b.0 { (u, v) } else { (v, u) };
         let mid = (a.0 + b.0) / 2.0;
-        let mut x = (self.free[left].1.min(mid), self.free[right].0.max(mid));
+        let mut x = (self.view.free[left].1.min(mid), self.view.free[right].0.max(mid));
         if left == v {
             x = (x.1, x.0);
         }
@@ -389,7 +507,7 @@ impl Router<'_> {
             let bow = 4.0 * offset / (knots[1].1 - knots[0].1);
             for bow in [bow, bow / 2.0, bow / 4.0, bow / 8.0] {
                 let ends = [(knots[0], first + bow), (knots[1], last - bow)];
-                if self.clear(ends[0], ends[1], 0) {
+                if self.clear(ends[0], ends[1], 0, CLEAR / 2.0) {
                     return self.cubic(ends[0], ends[1]);
                 }
             }
@@ -409,7 +527,7 @@ impl Router<'_> {
             // Skip as many knots as one cubic can; doubling the reach keeps this linear.
             let mut j = i;
             let mut step = 1;
-            while j + 1 < n && self.clear(ends[i], ends[(i + step).min(n - 1)], gate) {
+            while j + 1 < n && self.clear(ends[i], ends[(i + step).min(n - 1)], gate, CLEAR / 2.0) {
                 j = (i + step).min(n - 1);
                 step *= 2;
             }
@@ -431,8 +549,8 @@ impl Router<'_> {
         let s = slope(a.0, b.0);
         let part = |t: f64| ((a.0.0 + (b.0.0 - a.0.0) * t, a.0.1 + (b.0.1 - a.0.1) * t), s);
         let sizes = || [0.5, 0.25, 0.125, 0.0625].into_iter();
-        let head = sizes().find(|&t| self.clear(a, part(t), gate));
-        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, gate));
+        let head = sizes().find(|&t| self.clear(a, part(t), gate, CLEAR / 2.0));
+        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, gate, CLEAR / 2.0));
         if let Some(t) = head {
             self.cubic(a, part(t));
         }
@@ -446,7 +564,7 @@ impl Router<'_> {
 
     /// Whether the cubic x(y) with these end points and slopes stays inside the gates from
     /// number `gate` on.
-    fn clear(&self, (a, da): (Pt, f64), (b, db): (Pt, f64), gate: usize) -> bool {
+    fn clear(&self, (a, da): (Pt, f64), (b, db): (Pt, f64), gate: usize, slack: f64) -> bool {
         let h = b.1 - a.1;
         // Coefficients of x(t), with t from 0 to 1.
         let (c1, w) = (da * h, b.0 - a.0);
@@ -460,7 +578,7 @@ impl Router<'_> {
             let to = ((g.bottom - a.1) / h).min(1.0);
             let inside = |t: f64| {
                 let x = x(t);
-                x > g.left - CLEAR / 2.0 && x < g.right + CLEAR / 2.0
+                x > g.left - slack && x < g.right + slack
             };
             inside(from) && inside(to) && turns.iter().all(|&t| !(t > from && t < to) || inside(t))
         })
@@ -490,14 +608,22 @@ fn taut(start: Pt, end: Pt, gates: &[Gate]) -> Vec<Pt> {
     // From the last knot, the tightest strings along the left and the right ends of the gates.
     let mut sides = [VecDeque::new(), VecDeque::new()];
     let goal = Gate { top: end.1, bottom: end.1, left: end.0, right: f64::INFINITY };
-    let portals = gates.iter().flat_map(|g| [(g.top, g), (g.bottom, g)]);
-    let portals = portals.filter(|p| p.0 < end.1 - 0.5);
-    let mut above = start.1;
-    for (y, gate) in portals.chain([(end.1, &goal)]) {
-        if y < above + 0.5 {
-            continue;
+    let mut portals: Vec<Gate> = Vec::with_capacity(2 * gates.len() + 1);
+    for gate in gates {
+        for y in [gate.top, gate.bottom] {
+            match portals.last_mut() {
+                _ if y < start.1 + 0.5 || y > end.1 - 0.5 => {}
+                // Where two gates meet, both hold.
+                Some(p) if y < p.top + 0.5 => {
+                    (p.left, p.right) = (p.left.max(gate.left), p.right.min(gate.right));
+                }
+                _ => portals.push(Gate { top: y, ..*gate }),
+            }
         }
-        above = y;
+    }
+    portals.push(goal);
+    for gate in &portals {
+        let y = gate.top;
         for (k, x, s) in [(0, gate.left, 1.0), (1, gate.right, -1.0)] {
             if x.is_infinite() {
                 continue;
@@ -567,7 +693,12 @@ mod tests {
                         assert!(p.0.is_finite() && p.1.is_finite());
                         for (n, &(w, h)) in input.nodes.iter().enumerate() {
                             let c = at.verts[n];
-                            let inside = (p.0 - c.0).abs() < w / 2.0 && (p.1 - c.1).abs() < h / 2.0;
+                            let (dx, dy) = ((p.0 - c.0) / w * 2.0, (p.1 - c.1) / h * 2.0);
+                            let inside = if input.round[n] {
+                                dx * dx + dy * dy < 1.0
+                            } else {
+                                dx.abs() < 1.0 && dy.abs() < 1.0
+                            };
                             let own = n == edge.tail || n == edge.head;
                             assert!(
                                 own || !inside,

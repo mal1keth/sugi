@@ -56,6 +56,9 @@ pub struct ClusterIn {
 pub struct Input {
     /// Width and height.
     pub nodes: Vec<(f64, f64)>,
+    /// Whether a node leaves the corners of its box empty: nothing is both beyond 60% of its half
+    /// width and 80% of its half height, as for an ellipse. Missing means no.
+    pub round: Vec<bool>,
     /// Innermost cluster of each node.
     pub cluster_of: Vec<Option<usize>>,
     pub edges: Vec<EdgeIn>,
