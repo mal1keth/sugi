@@ -17,10 +17,10 @@ fn num(out: &mut String, x: f64) {
         out.push('-');
     }
     let _ = write!(out, "{}", a / 100);
-    if a % 100 != 0 {
+    if !a.is_multiple_of(100) {
         out.push('.');
         out.push((b'0' + (a / 10 % 10) as u8) as char);
-        if a % 10 != 0 {
+        if !a.is_multiple_of(10) {
             out.push((b'0' + (a % 10) as u8) as char);
         }
     }
@@ -307,9 +307,12 @@ pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
     num(out, pad);
     out.push(' ');
     num(out, pad);
-    out.push_str(")\">\n<title>");
-    escape(out, &g.subs[0].name);
-    out.push_str("</title>\n");
+    out.push_str(")\">\n");
+    if !g.subs[0].name.is_empty() {
+        out.push_str("<title>");
+        escape(out, &g.subs[0].name);
+        out.push_str("</title>\n");
+    }
     let plain_style =
         Style { filled: true, rounded: false, invisible: false, dash: "", width: 1.0 };
     let pen = plain_style.pen(root.get(K::bgcolor).unwrap_or("white"), "");
