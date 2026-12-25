@@ -46,9 +46,10 @@ pub struct EdgeIn {
 pub struct ClusterIn {
     /// Parents come before children.
     pub parent: Option<usize>,
-    pub margin: f64,
-    /// Label size; space is reserved above the cluster's first rank.
-    pub label: Option<(f64, f64)>,
+    /// Space between the content and the border: left, top, right, bottom. Holds the label.
+    pub pad: [f64; 4],
+    /// The border is at least this wide (0 without a label).
+    pub min_width: f64,
 }
 
 #[derive(Clone, Debug, Default)]

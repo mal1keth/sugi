@@ -1,6 +1,7 @@
 //! Fast layered graph drawing. See `DESIGN.md`.
 pub mod layers;
 pub mod order;
+pub mod parse;
 pub mod position;
 pub mod rank;
 pub mod route;
