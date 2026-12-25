@@ -26,19 +26,22 @@ const CLUSTER_WEIGHT: i64 = 128;
 /// Least vertical room between layers and between cluster boxes.
 const MIN_GAP: f64 = 8.0;
 
-/// Largest problem that is solved in full; beyond it rows are swept into place first, and then
-/// long edges stay as straight as that made them.
-const LIMIT: usize = 30_000;
-/// Most blocks to solve for. Beyond that the sweeps have to do.
-const BLOCKS: usize = 60_000;
+/// Most work to solve a problem in full: its size times the root of the average row length, about
+/// a microsecond each. Beyond it rows are swept into place, and the result is improved slice by
+/// slice: first with what is straight joined together, then without.
+const LIMIT: f64 = 600_000.0;
+/// Blocks per slice in the two steps.
+const SLICES: [usize; 2] = [50_000, 8_000];
+/// Beyond this even slices take too long.
+const HUGE: usize = 250_000;
 
 pub fn place(input: &Input, layers: &Layers) -> Coords {
-    place_up_to(LIMIT, input, layers)
+    place_with(LIMIT, SLICES, input, layers)
 }
 
-fn place_up_to(limit: usize, input: &Input, layers: &Layers) -> Coords {
+fn place_with(limit: f64, slices: [usize; 2], input: &Input, layers: &Layers) -> Coords {
     let (y, bands, cluster_y) = heights(input, layers);
-    let (x, cluster_x) = columns(limit, input, layers);
+    let (x, cluster_x) = columns(limit, slices, input, layers);
     let mut left = 0f64;
     let mut right = 0f64;
     let mut bottom = bands.last().map_or(0.0, |b| b.1);
@@ -152,7 +155,12 @@ const FAR: i64 = 1 << 40;
 ///
 /// Variables are numbered row by row, left to right, so that terms join nearby numbers; then come
 /// each cluster's left and right border.
-fn columns(limit: usize, input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
+fn columns(
+    limit: f64,
+    slices: [usize; 2],
+    input: &Input,
+    layers: &Layers,
+) -> (Vec<f64>, Vec<Span>) {
     let verts = layers.verts.len();
     let mut var = vec![0u32; verts];
     let mut first = vec![0];
@@ -174,16 +182,29 @@ fn columns(limit: usize, input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>
     }
     let mut sweeper = Sweeper::new(n, &arcs, first);
     let mut x = vec![0; n];
-    let mut block = leaves(&arcs, &base, &sweeper.terms);
-    if n > limit {
+    let block = leaves(&arcs, &base, &sweeper.terms);
+    // Trees are easy to solve if numbered along their branches, and hard to get right by sweeps.
+    let forest = input.edges.len() * 10 <= input.nodes.len() * 11;
+    let work = n as f64 * (n as f64 / layers.ranks.len().max(1) as f64).sqrt();
+    if work <= limit {
+        improve(&arcs, &block, &base, None, n, &mut x);
+    } else if forest && n <= HUGE {
+        improve(&arcs, &block, &base, Some(&walk(n, &sweeper.terms)), n, &mut x);
+    } else {
         sweeper.guess(&mut x[..verts]);
         if let Some(order) = order {
             order.repair(&mut x, verts);
             sweeper.relax(&mut x);
         }
-        join_runs(&x[..verts], &sweeper.terms, &mut block);
+        if n <= HUGE {
+            let joined = join_straight(&x[..verts], &sweeper.terms, &block);
+            let leaders = |b: &Block| (0..).zip(b).filter(|&(v, b)| v == b.0).count();
+            if leaders(&joined) * 3 <= leaders(&block) * 2 {
+                improve(&arcs, &joined, &base, None, slices[0], &mut x);
+            }
+            improve(&arcs, &block, &base, None, slices[1], &mut x);
+        }
     }
-    exact(&arcs, &block, &mut x);
     sweeper.balance(&mut x);
     x.iter_mut().zip(&base).for_each(|(x, base)| *x += base);
     let borders = x[verts..].as_chunks().0.iter().map(|&[l, r]| (l as f64, r as f64)).collect();
@@ -208,23 +229,61 @@ fn leaves(arcs: &[Arc], base: &[i64], terms: &Terms) -> Block {
     block
 }
 
-/// Joins runs of vertices with one link up and one down that are straight in `x`. Not always
-/// optimal, but never worse than `x`, and long edges are most of a large problem.
-fn join_runs(x: &[i64], terms: &Terms, block: &mut Block) {
-    let slim = |v: usize| terms.of(v, UP).len() == 1 && terms.of(v, DOWN).len() == 1;
-    for v in (0..x.len()).filter(|&v| slim(v)) {
-        let t = terms.of(v, UP)[0];
-        let to = t.to as usize;
-        if slim(to) && x[v] == x[to] + t.off {
-            block[v] = (block[to].0, block[to].1 + t.off);
+/// Joins vertices along links that are straight in `x`. At most one vertex below lines up with
+/// each, and most line up with something, so this halves a problem or better. The optimum is lost
+/// but nothing gets worse than `x`.
+fn join_straight(x: &[i64], terms: &Terms, block: &Block) -> Block {
+    let mut joined = block.clone();
+    for v in 0..x.len() {
+        let straight = |t: &&Term| x[v] == x[t.to as usize] + t.off;
+        let link = terms.of(v, UP).iter().filter(straight).max_by_key(|t| t.over);
+        if let Some(t) = link.filter(|_| block[v].0 as usize == v) {
+            let (to, d) = joined[t.to as usize];
+            joined[v] = (to, d + t.off);
         }
     }
+    for (v, &(leader, d)) in (0..).zip(block).filter(|&(v, b)| v != b.0) {
+        let (to, e) = joined[leader as usize];
+        joined[v as usize] = (to, d + e);
+    }
+    joined
 }
 
-/// Moves blocks to an optimum, unless there are too many. Vertices without links cannot change
-/// it, but long rows of them slow the solver down: the arcs before and after are joined, and they
-/// are put back afterwards.
-fn exact(arcs: &[Arc], block: &Block, x: &mut [i64]) {
+/// Numbers variables along links, branch by branch.
+fn walk(n: usize, terms: &Terms) -> Vec<u32> {
+    let mut number = vec![u32::MAX; n];
+    let mut count = 0;
+    let mut stack = Vec::new();
+    for root in 0..n {
+        stack.push(root as u32);
+        while let Some(v) = stack.pop().map(|v| v as usize) {
+            if number[v] == u32::MAX {
+                number[v] = count;
+                count += 1;
+                let next = terms.of(v, DOWN).iter().rev().chain(terms.of(v, UP));
+                stack.extend(next.map(|t| t.to).filter(|&w| number[w as usize] == u32::MAX));
+            }
+        }
+    }
+    number
+}
+
+/// Moves blocks to an optimum if there are at most `size`. Otherwise cuts the drawing into
+/// vertical slices of that many, each half over the next, and moves the blocks of one slice at a
+/// time, which still never makes things worse.
+///
+/// Vertices without links cannot change the optimum, but long rows of them slow the solver down:
+/// the arcs before and after are joined, and they are put back afterwards.
+/// The solver likes arcs that are close in the graph to be listed close together: row by row, or
+/// by `number` if given.
+fn improve(
+    arcs: &[Arc],
+    block: &Block,
+    base: &[i64],
+    number: Option<&[u32]>,
+    size: usize,
+    x: &mut [i64],
+) {
     // The nearest linked variable on the left and the distance from it, if there is one.
     let mut from = vec![None; x.len()];
     for a in arcs.iter().filter(|a| a.over > 0 || a.under < HARD) {
@@ -233,9 +292,6 @@ fn exact(arcs: &[Arc], block: &Block, x: &mut [i64]) {
         }
     }
     let linked: Vec<bool> = from.iter().map(Option::is_some).collect();
-    if linked.iter().filter(|&&l| l).count() > BLOCKS {
-        return;
-    }
     let mut kept: Vec<Arc> = Vec::with_capacity(arcs.len());
     let mut last = vec![usize::MAX; x.len()];
     for a in arcs {
@@ -257,9 +313,13 @@ fn exact(arcs: &[Arc], block: &Block, x: &mut [i64]) {
             kept.push(Arc { u, v, len, ..*a });
         }
     }
-    let best = solve(x.len(), &kept);
-    for (x, &(v, d)) in x.iter_mut().zip(block).filter(|(_, b)| linked[b.0 as usize]) {
-        *x = best[v as usize] + d;
+    if let Some(number) = number {
+        kept.sort_by_key(|a| number[a.u as usize].min(number[a.v as usize]));
+    }
+    let mut moving: Vec<u32> = (0..x.len() as u32).filter(|&v| linked[v as usize]).collect();
+    solve_slices(&kept, &mut moving, base, size, x);
+    for (v, &(to, d)) in block.iter().enumerate().filter(|(_, b)| linked[b.0 as usize]) {
+        x[v] = x[to as usize] + d;
     }
     let free = |v: u32| block[v as usize].0 == v && !linked[v as usize];
     for a in arcs.iter().filter(|a| free(a.v) && from[a.v as usize].is_some()) {
@@ -267,6 +327,60 @@ fn exact(arcs: &[Arc], block: &Block, x: &mut [i64]) {
     }
     for a in arcs.iter().rev().filter(|a| free(a.u) && from[a.u as usize].is_none()) {
         x[a.u as usize] = x[a.v as usize] - a.len;
+    }
+}
+
+fn solve_slices(arcs: &[Arc], moving: &mut [u32], base: &[i64], size: usize, x: &mut [i64]) {
+    // Slice `s` holds the halves `s` and `s + 1`.
+    let mut half = moving.len().max(1);
+    if half > size {
+        moving.sort_unstable_by_key(|&v| (x[v as usize] + base[v as usize], v));
+        half = size / 2;
+    }
+    let slices = moving.len().div_ceil(half).max(2) - 1;
+    let mut part = vec![0usize; x.len()];
+    for (i, &v) in moving.iter().enumerate() {
+        part[v as usize] = i / half;
+    }
+    // Arcs by slice; an arc can matter to four.
+    let slices_of = |a: &Arc| {
+        let (s, t) = (part[a.u as usize], part[a.v as usize]);
+        let (s, t) = (s.min(t), s.max(t));
+        let near = [s.wrapping_sub(1), s, if t > s + 1 { t - 1 } else { slices }];
+        near.into_iter().chain([if t > s { t } else { slices }]).filter(move |&s| s < slices)
+    };
+    let mut first = vec![0u32; slices + 2];
+    arcs.iter().flat_map(slices_of).for_each(|s| first[s + 2] += 1);
+    for s in 2..slices + 2 {
+        first[s] += first[s - 1];
+    }
+    let mut list = vec![0u32; first[slices + 1] as usize];
+    for (i, a) in arcs.iter().enumerate() {
+        for s in slices_of(a) {
+            list[first[s + 1] as usize] = i as u32;
+            first[s + 1] += 1;
+        }
+    }
+    let mut id = vec![0u32; x.len()];
+    let mut local = Vec::new();
+    for s in 0..slices {
+        let inside = &moving[s * half..moving.len().min((s + 2) * half)];
+        for (&v, i) in inside.iter().zip(1..) {
+            id[v as usize] = i;
+        }
+        // Everything outside is variable 0, at place 0.
+        local.clear();
+        local.extend(list[first[s] as usize..first[s + 1] as usize].iter().map(|&i| {
+            let a = arcs[i as usize];
+            let (u, v) = (id[a.u as usize], id[a.v as usize]);
+            let fixed = |i: u32, v: u32| if i == 0 { x[v as usize] } else { 0 };
+            Arc { u, v, len: a.len + fixed(u, a.u) - fixed(v, a.v), ..a }
+        }));
+        let best = solve(inside.len() + 1, &local);
+        for &v in inside {
+            x[v as usize] = best[id[v as usize] as usize] - best[0];
+            id[v as usize] = 0;
+        }
     }
 }
 
@@ -705,7 +819,7 @@ pub mod tests {
     };
 
     /// A random graph with clusters, labels, ports, flat edges, loops and parallel edges, laid out.
-    /// Every third by sweeps.
+    /// Every third the way large graphs are.
     pub fn random(seed: u64) -> (Input, Layers, Coords) {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut below = |n: usize| {
@@ -754,7 +868,10 @@ pub mod tests {
         let low = rank.iter().min().copied().unwrap();
         let mut layers = build(&input, &rank.iter().map(|r| r - low).collect::<Vec<_>>());
         order(&input, &mut layers);
-        let at = place_up_to(if seed.is_multiple_of(3) { 0 } else { LIMIT }, &input, &layers);
+        let at = match seed % 3 {
+            0 => place_with(0.0, [30, 10], &input, &layers),
+            _ => place(&input, &layers),
+        };
         (input, layers, at)
     }
 
