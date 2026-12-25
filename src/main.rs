@@ -16,7 +16,7 @@ struct Options {
     /// `-O`: name outputs after inputs.
     auto: bool,
     verbose: bool,
-    attrs: Vec<(char, String, String)>,
+    attrs: Vec<(String, String, String)>,
     files: Vec<String>,
 }
 
@@ -48,7 +48,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, St
             'o' => o.output = Some(rest),
             'G' | 'N' | 'E' => {
                 let (k, v) = rest.split_once('=').unwrap_or((&rest, "true"));
-                o.attrs.push((flag, k.into(), v.into()));
+                o.attrs.push((flag.into(), k.into(), v.into()));
             }
             'O' => o.auto = true,
             'v' => o.verbose = true,
@@ -102,7 +102,7 @@ fn run(o: &Options) -> Result<(), String> {
 
 fn render(src: &str, o: &Options, out: &mut String) -> Result<(), String> {
     let mut laps = Laps { on: o.verbose, last: Instant::now() };
-    let attrs: Vec<_> = o.attrs.iter().map(|(c, k, v)| (*c, &**k, &**v)).collect();
+    let attrs: Vec<_> = o.attrs.iter().map(|(c, k, v)| (&**c, &**k, &**v)).collect();
     let graphs = parse::parse(src, &attrs)?;
     laps.end("parse");
     for g in &graphs {

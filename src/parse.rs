@@ -5,70 +5,20 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 /// Attributes the program reads; the discriminant is the interned key.
 macro_rules! known {
-    ($($id:ident),*) => {
+    ($($id:ident)*) => {
         #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
         #[derive(Clone, Copy)]
         pub enum K { $($id),* }
         const KNOWN: &[&str] = &[$(stringify!($id)),*];
     };
 }
-known!(
-    label,
-    width,
-    height,
-    fixedsize,
-    margin,
-    shape,
-    style,
-    fontsize,
-    fontname,
-    fontcolor,
-    color,
-    fillcolor,
-    bgcolor,
-    pencolor,
-    penwidth,
-    sides,
-    peripheries,
-    regular,
-    labelloc,
-    labeljust,
-    id,
-    class,
-    URL,
-    href,
-    tooltip,
-    target,
-    rank,
-    cluster,
-    weight,
-    minlen,
-    constraint,
-    tailport,
-    headport,
-    tailclip,
-    headclip,
-    lhead,
-    ltail,
-    compound,
-    dir,
-    arrowhead,
-    arrowtail,
-    arrowsize,
-    xlabel,
-    headlabel,
-    taillabel,
-    nodesep,
-    ranksep,
-    rankdir,
-    splines,
-    size,
-    ratio,
-    pad,
-    orientation
-);
-
-const NONE: u32 = u32::MAX;
+known! {
+    URL arrowhead arrowsize arrowtail bgcolor class cluster color compound constraint dir
+    fillcolor fixedsize fontcolor fontname fontsize headclip headlabel headport height href id
+    label labeljust labelloc lhead ltail margin minlen nodesep pad pencolor penwidth peripheries
+    rank rankdir ranksep ratio regular shape sides size splines style tailclip taillabel tailport
+    target tooltip weight width xlabel
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Val<'a> {
@@ -76,11 +26,49 @@ pub struct Val<'a> {
     pub html: bool,
 }
 
-/// One link of a persistent list, newest first, so objects can share their defaults.
+impl<'a> Val<'a> {
+    fn plain(text: impl Into<Cow<'a, str>>) -> Self {
+        Val { text: text.into(), html: false }
+    }
+}
+
+const NONE: u32 = u32::MAX;
+
+/// Persistent lists, newest link first, so that objects can share their defaults.
+#[derive(Default)]
+struct Lists<'a>(Vec<Attr<'a>>);
+
 struct Attr<'a> {
     key: u32,
     next: u32,
     val: Val<'a>,
+}
+
+impl<'a> Lists<'a> {
+    fn iter(&self, mut head: u32) -> impl Iterator<Item = &Attr<'a>> {
+        std::iter::from_fn(move || {
+            let a = self.0.get(head as usize)?;
+            head = a.next;
+            Some(a)
+        })
+    }
+
+    fn push(&mut self, head: &mut u32, key: u32, val: Val<'a>) {
+        self.0.push(Attr { key, next: *head, val });
+        *head = self.0.len() as u32 - 1;
+    }
+
+    /// Like `push`, but drops an older value so that lists of defaults stay short.
+    fn replace(&mut self, head: &mut u32, key: u32, val: Val<'a>) {
+        if self.iter(*head).any(|a| a.key == key) {
+            let old: Vec<_> = self.iter(*head).map(|a| (a.key, a.val.clone())).collect();
+            *head = NONE;
+            for (k, v) in old.into_iter().rev().filter(|a| a.0 != key) {
+                self.push(head, k, v);
+            }
+        }
+        self.push(head, key, val);
+    }
 }
 
 pub struct Node<'a> {
@@ -110,8 +98,25 @@ pub struct Graph<'a> {
     pub nodes: Vec<Node<'a>>,
     pub edges: Vec<Edge>,
     pub subs: Vec<Sub<'a>>,
-    attrs: Vec<Attr<'a>>,
+    lists: Lists<'a>,
     keys: Vec<Cow<'a, str>>,
+}
+
+impl<'a> Graph<'a> {
+    pub fn attrs(&self, head: u32) -> Attrs<'_> {
+        let mut out = Attrs([None; KNOWN.len()]);
+        for a in self.lists.iter(head) {
+            if let Some(slot @ None) = out.0.get_mut(a.key as usize) {
+                *slot = Some(&a.val);
+            }
+        }
+        out
+    }
+
+    /// Every attribute set from `head`, newest first; a key may repeat.
+    pub fn all_attrs(&self, head: u32) -> impl Iterator<Item = (&str, &Val<'a>)> {
+        self.lists.iter(head).map(|a| (&*self.keys[a.key as usize], &a.val))
+    }
 }
 
 /// The values of one object, by known key.
@@ -125,64 +130,27 @@ impl<'g> Attrs<'g> {
     pub fn get(&self, k: K) -> Option<&'g str> {
         self.val(k).map(|v| &*v.text).filter(|s| !s.is_empty())
     }
+    /// The number `k` starts with, as in `0.5 equally`.
     pub fn num(&self, k: K) -> Option<f64> {
-        self.get(k)?.trim().parse().ok().filter(|x: &f64| x.is_finite())
+        number(self.get(k)?.split_whitespace().next()?)
+    }
+    /// `x,y`, or one number for both.
+    pub fn pair(&self, k: K) -> Option<(f64, f64)> {
+        let mut parts = self.get(k)?.trim_end_matches('!').split(',').map(number);
+        let x = parts.next()??;
+        Some((x, parts.next().flatten().unwrap_or(x)))
     }
     pub fn flag(&self, k: K, default: bool) -> bool {
-        self.get(k).map_or(default, truthy)
-    }
-}
-
-pub fn truthy(s: &str) -> bool {
-    s.eq_ignore_ascii_case("true")
-        || s.eq_ignore_ascii_case("yes")
-        || s.trim().parse::<f64>().is_ok_and(|x| x != 0.0)
-}
-
-impl<'a> Graph<'a> {
-    pub fn attrs(&self, head: u32) -> Attrs<'_> {
-        let mut out = Attrs([None; KNOWN.len()]);
-        for a in self.chain(head) {
-            if let Some(slot @ None) = out.0.get_mut(a.key as usize) {
-                *slot = Some(&a.val);
-            }
-        }
-        out
-    }
-
-    /// Every attribute set from `head`, newest first; a key may repeat.
-    pub fn all_attrs(&self, head: u32) -> impl Iterator<Item = (&str, &Val<'a>)> {
-        self.chain(head).map(|a| (&*self.keys[a.key as usize], &a.val))
-    }
-
-    fn chain(&self, mut head: u32) -> impl Iterator<Item = &Attr<'a>> {
-        std::iter::from_fn(move || {
-            let a = self.attrs.get(head as usize)?;
-            head = a.next;
-            Some(a)
+        self.get(k).map_or(default, |s| {
+            s.eq_ignore_ascii_case("true")
+                || s.eq_ignore_ascii_case("yes")
+                || number(s).is_some_and(|x| x != 0.0)
         })
     }
+}
 
-    fn push(&mut self, head: &mut u32, key: u32, val: Val<'a>) {
-        self.attrs.push(Attr { key, next: *head, val });
-        *head = self.attrs.len() as u32 - 1;
-    }
-
-    /// Like `push`, but drops an older value so that lists of defaults stay short.
-    fn replace(&mut self, head: &mut u32, key: u32, val: Val<'a>) {
-        if self.chain(*head).any(|a| a.key == key) {
-            let old: Vec<_> = self
-                .chain(*head)
-                .filter(|a| a.key != key)
-                .map(|a| (a.key, a.val.clone()))
-                .collect();
-            *head = NONE;
-            for (k, v) in old.into_iter().rev() {
-                self.push(head, k, v);
-            }
-        }
-        self.push(head, key, val);
-    }
+fn number(s: &str) -> Option<f64> {
+    s.trim().parse().ok().filter(|x: &f64| x.is_finite())
 }
 
 /// FxHash: names are short and the default hasher shows up in profiles.
@@ -194,17 +162,9 @@ impl Hasher for Fx {
         for c in bytes.chunks(8) {
             let mut b = [0; 8];
             b[..c.len()].copy_from_slice(c);
-            self.write_u64(u64::from_le_bytes(b));
+            let x = u64::from_le_bytes(b);
+            self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
-    }
-    fn write_u8(&mut self, x: u8) {
-        self.write_u64(x as u64);
-    }
-    fn write_u32(&mut self, x: u32) {
-        self.write_u64(x as u64);
-    }
-    fn write_u64(&mut self, x: u64) {
-        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     fn finish(&self) -> u64 {
         self.0.rotate_left(26)
@@ -212,17 +172,16 @@ impl Hasher for Fx {
 }
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 enum Tok<'a> {
     Id(Val<'a>),
-    /// Lower-case keyword.
-    Kw(&'static str),
-    Sym(u8),
-    /// True for `->`.
-    Op(bool),
+    /// A symbol, or a keyword in lower case.
+    Is(&'a str),
+    #[default]
     Eof,
 }
 
+#[derive(Default)]
 struct Lexer<'a> {
     src: &'a str,
     /// Start of the current token, and where to read on.
@@ -233,124 +192,105 @@ struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     fn fail<T>(&self, what: &str) -> Result<T, String> {
-        let line = 1 + self.src.as_bytes()[..self.at].iter().filter(|&&b| b == b'\n').count();
-        let near: String =
-            self.src[self.at..].chars().take_while(|c| *c != '\n').take(20).collect();
+        let (before, rest) = self.src.split_at(self.at);
+        let line = 1 + before.matches('\n').count();
+        let near: String = rest.chars().take_while(|c| *c != '\n').take(20).collect();
         Err(match near.as_str() {
-            "" if self.at == self.src.len() => format!("line {line}: {what} at end of input"),
+            "" => format!("line {line}: {what} at end of input"),
             _ => format!("line {line}: {what} near '{near}'"),
         })
     }
 
     /// Skips blanks and comments.
     fn skip(&mut self) -> Result<(), String> {
-        let s = self.src.as_bytes();
         loop {
-            let rest = &s[self.pos..];
-            let line_start = self.pos == 0 || s[self.pos - 1] == b'\n';
-            match rest {
-                [b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | 0, ..] => self.pos += 1,
-                [b'#', ..] if line_start => self.line(),
-                [b'/', b'/', ..] => self.line(),
-                [b'/', b'*', ..] => match self.src[self.pos + 2..].find("*/") {
-                    Some(n) => self.pos += n + 4,
+            let rest = &self.src[self.pos..];
+            let line_start = self.src[..self.pos].ends_with('\n') || self.pos == 0;
+            let line = || rest.find('\n').unwrap_or(rest.len());
+            self.pos += match rest.as_bytes() {
+                [b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | 0, ..] => 1,
+                [b'#', ..] if line_start => line(),
+                [b'/', b'/', ..] => line(),
+                [b'/', b'*', ..] => match rest[2..].find("*/") {
+                    Some(n) => n + 4,
                     None => {
                         self.at = self.pos;
                         return self.fail("unterminated comment");
                     }
                 },
                 _ => return Ok(()),
-            }
+            };
         }
     }
 
-    fn line(&mut self) {
-        let rest = &self.src[self.pos..];
-        self.pos += rest.find('\n').unwrap_or(rest.len());
+    /// The next `n` bytes.
+    fn take(&mut self, n: usize) -> &'a str {
+        self.pos += n;
+        &self.src[self.pos - n..self.pos]
     }
 
-    fn next(&mut self) -> Result<Tok<'a>, String> {
+    fn next(&mut self) -> Result<(), String> {
         self.skip()?;
         self.at = self.pos;
         let s = &self.src.as_bytes()[self.pos..];
         let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80;
-        let new = match s {
+        self.tok = match s {
             [] => Tok::Eof,
-            [b'"', ..] => Tok::Id(Val { text: self.quoted()?, html: false }),
+            [b'"', ..] => Tok::Id(Val::plain(self.quoted()?)),
             [b'<', ..] => Tok::Id(Val { text: self.html()?.into(), html: true }),
-            [b'-', c @ (b'-' | b'>'), ..] => {
-                self.pos += 2;
-                Tok::Op(*c == b'>')
-            }
+            [b'-', b'-' | b'>', ..] => Tok::Is(self.take(2)),
             [b'0'..=b'9' | b'.' | b'-', ..] => {
                 let sign = (s[0] == b'-') as usize;
-                let digits =
-                    |from: usize| s[from..].iter().take_while(|b| b.is_ascii_digit()).count();
-                let mut n = sign + digits(sign);
-                let mut any = n > sign;
-                if s.get(n) == Some(&b'.') {
-                    let frac = digits(n + 1);
-                    any |= frac > 0;
-                    n += 1 + frac;
-                }
-                if !any {
+                let mut dots = 0;
+                let part = |b: &&u8| {
+                    dots += (**b == b'.') as u32;
+                    b.is_ascii_digit() || **b == b'.' && dots == 1
+                };
+                let n = sign + s[sign..].iter().take_while(part).count();
+                if !s[..n].iter().any(u8::is_ascii_digit) {
                     return self.fail("syntax error");
                 }
-                self.word(n)
+                Tok::Id(Val::plain(self.take(n)))
             }
             [c, ..] if word(c) => {
-                let n = s.iter().take_while(|b| word(b)).count();
-                let kw = ["node", "edge", "graph", "digraph", "subgraph", "strict"];
-                match kw.iter().find(|k| k.len() == n && k.as_bytes().eq_ignore_ascii_case(&s[..n]))
-                {
-                    Some(k) => {
-                        self.pos += n;
-                        Tok::Kw(k)
-                    }
-                    None => self.word(n),
+                let text = self.take(s.iter().take_while(|b| word(b)).count());
+                let keywords = ["node", "edge", "graph", "digraph", "subgraph", "strict"];
+                match keywords.iter().find(|k| k.eq_ignore_ascii_case(text)) {
+                    Some(k) => Tok::Is(k),
+                    None => Tok::Id(Val::plain(text)),
                 }
             }
-            [c, ..] => {
-                self.pos += 1;
-                Tok::Sym(*c)
-            }
+            _ => Tok::Is(self.take(1)),
         };
-        Ok(std::mem::replace(&mut self.tok, new))
-    }
-
-    fn word(&mut self, n: usize) -> Tok<'a> {
-        let text = &self.src[self.pos..self.pos + n];
-        self.pos += n;
-        Tok::Id(Val { text: text.into(), html: false })
+        Ok(())
     }
 
     /// A quoted string and any others joined to it with `+`.
     fn quoted(&mut self) -> Result<Cow<'a, str>, String> {
+        let s = self.src.as_bytes();
         let mut out = Cow::Borrowed("");
         loop {
-            let from = self.pos + 1;
-            let mut special = false;
-            let mut bytes = self.src.as_bytes()[from..].iter().enumerate();
-            let end = loop {
-                match bytes.next() {
-                    Some((i, b'"')) => break from + i,
-                    Some((_, b'\\')) => {
-                        special |= matches!(bytes.next(), Some((_, b'"' | b'\n' | b'\r')));
-                    }
-                    Some(_) => (),
-                    None => return self.fail("unterminated string"),
+            // `from` is where the text not yet in `out` starts.
+            let mut from = self.pos + 1;
+            let mut at = from;
+            while s.get(at) != Some(&b'"') {
+                // `\"` is a quote and an escaped newline vanishes; other escapes belong to labels.
+                let (skip, next) = match s.get(at..).unwrap_or(&[]) {
+                    [] => return self.fail("unterminated string"),
+                    [b'\\', b'"', ..] => (1, 2),
+                    [b'\\', b'\r', b'\n', ..] => (3, 3),
+                    [b'\\', b'\n' | b'\r', ..] => (2, 2),
+                    [b'\\', ..] => (0, 2),
+                    _ => (0, 1),
+                };
+                if skip > 0 {
+                    out += &self.src[from..at];
+                    from = at + skip;
                 }
-            };
-            let mut part = Cow::Borrowed(&self.src[from..end]);
-            if special {
-                part = unescape(&part).into();
+                at += next;
             }
-            if out.is_empty() {
-                out = part;
-            } else {
-                out.to_mut().push_str(&part);
-            }
-            self.pos = end + 1;
+            out += &self.src[from..at];
+            self.pos = at + 1;
             self.skip()?;
             if !self.src[self.pos..].starts_with('+') {
                 return Ok(out);
@@ -365,59 +305,51 @@ impl<'a> Lexer<'a> {
     }
 
     fn html(&mut self) -> Result<&'a str, String> {
-        let from = self.pos + 1;
         let mut depth = 0;
-        for (i, b) in self.src.as_bytes()[from..].iter().enumerate() {
-            match b {
-                b'<' => depth += 1,
-                b'>' if depth == 0 => {
-                    self.pos = from + i + 1;
-                    return Ok(&self.src[from..from + i]);
-                }
-                b'>' => depth -= 1,
-                _ => (),
+        for (i, b) in self.src.as_bytes()[self.pos..].iter().enumerate() {
+            depth += (*b == b'<') as usize;
+            depth -= (*b == b'>') as usize;
+            if depth == 0 {
+                let text = self.take(i + 1);
+                return Ok(&text[1..i]);
             }
         }
         self.fail("unterminated HTML string")
     }
 
-    fn eat(&mut self, c: u8) -> Result<bool, String> {
-        let hit = self.tok == Tok::Sym(c);
+    fn eat(&mut self, symbol: &str) -> Result<bool, String> {
+        let hit = self.tok == Tok::Is(symbol);
         if hit {
             self.next()?;
         }
         Ok(hit)
     }
 
+    fn expect(&mut self, symbol: &str) -> Result<(), String> {
+        if self.eat(symbol)? { Ok(()) } else { self.fail(&format!("expected '{symbol}'")) }
+    }
+
     fn id(&mut self) -> Result<Val<'a>, String> {
-        match self.tok {
-            Tok::Id(_) => match self.next()? {
-                Tok::Id(v) => Ok(v),
-                _ => unreachable!(),
-            },
-            _ => self.fail("syntax error"),
-        }
+        let Tok::Id(v) = &self.tok else { return self.fail("syntax error") };
+        let v = v.clone();
+        self.next()?;
+        Ok(v)
+    }
+
+    /// The name of a graph, empty if it has none.
+    fn name(&mut self) -> Result<Cow<'a, str>, String> {
+        if let Tok::Id(_) = self.tok { Ok(self.id()?.text) } else { Ok("".into()) }
     }
 }
 
-/// `\"` becomes `"` and an escaped newline vanishes; other escapes belong to labels.
-fn unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('\\', Some('"')) => out.push(chars.next().unwrap()),
-            ('\\', Some('\n')) => _ = chars.next(),
-            ('\\', Some('\r')) => {
-                chars.next();
-                chars.next_if_eq(&'\n');
-            }
-            ('\\', Some(_)) => out.extend([c, chars.next().unwrap()]),
-            _ => out.push(c),
-        }
-    }
-    out
+/// Whether the language reads `s` as itself without quotes.
+pub fn bare(s: &str) -> bool {
+    let mut lex = Lexer { src: s, ..Lexer::default() };
+    lex.next().is_ok() && lex.tok == Tok::Id(Val::plain(s))
 }
+
+/// A node of an edge statement, and its port.
+type End<'a> = (u32, Option<Cow<'a, str>>);
 
 /// An open `{ ... }`.
 struct Scope<'a> {
@@ -426,9 +358,10 @@ struct Scope<'a> {
     edge_attrs: u32,
     /// Operands of the current statement: `ends[starts[i]..starts[i + 1]]`.
     starts: Vec<usize>,
-    ends: Vec<(u32, Option<Cow<'a, str>>)>,
+    ends: Vec<End<'a>>,
 }
 
+#[derive(Default)]
 struct Parser<'a> {
     lex: Lexer<'a>,
     g: Graph<'a>,
@@ -440,190 +373,147 @@ struct Parser<'a> {
     pairs: Map<(u32, u32), u32>,
 }
 
-/// Reads every graph in `src`, after adding the command line's `-G`, `-N` and `-E` settings.
-pub fn parse<'a>(src: &'a str, cli: &[(char, &'a str, &'a str)]) -> Result<Vec<Graph<'a>>, String> {
-    let src = src.trim_start_matches('\u{feff}');
-    let mut lex = Lexer { src, at: 0, pos: 0, tok: Tok::Eof };
+/// Reads every graph in `src`, after adding the command line's `G`, `N` and `E` settings.
+pub fn parse<'a>(src: &'a str, cli: &[(&str, &'a str, &'a str)]) -> Result<Vec<Graph<'a>>, String> {
+    let mut lex = Lexer { src: src.trim_start_matches('\u{feff}'), ..Lexer::default() };
     lex.next()?;
     let mut out = vec![];
     while lex.tok != Tok::Eof {
-        let mut p = Parser {
-            lex,
-            g: Graph::default(),
-            keys: Map::default(),
-            names: Map::default(),
-            subs: Map::default(),
-            members: HashSet::default(),
-            pairs: Map::default(),
-        };
+        let mut p = Parser { lex, ..Parser::default() };
         p.graph(cli)?;
         out.push(p.g);
         lex = p.lex;
-        while lex.eat(b';')? {}
+        while lex.eat(";")? {}
     }
     Ok(out)
 }
 
 impl<'a> Parser<'a> {
-    fn graph(&mut self, cli: &[(char, &'a str, &'a str)]) -> Result<(), String> {
+    fn graph(&mut self, cli: &[(&str, &'a str, &'a str)]) -> Result<(), String> {
         for k in KNOWN {
             self.key((*k).into());
         }
-        self.g.strict = self.lex.tok == Tok::Kw("strict");
-        if self.g.strict {
-            self.lex.next()?;
-        }
-        self.g.directed = self.lex.tok == Tok::Kw("digraph");
-        if !self.g.directed && self.lex.tok != Tok::Kw("graph") {
+        self.g.strict = self.lex.eat("strict")?;
+        self.g.directed = self.lex.eat("digraph")?;
+        if !self.g.directed && !self.lex.eat("graph")? {
             return self.lex.fail("expected 'graph' or 'digraph'");
         }
-        self.lex.next()?;
-        let name = if let Tok::Id(_) = self.lex.tok { self.lex.id()?.text } else { "".into() };
-        if self.lex.tok != Tok::Sym(b'{') {
-            return self.lex.fail("expected '{'");
-        }
-        self.lex.next()?;
+        let name = self.lex.name()?;
+        self.lex.expect("{")?;
         self.g.subs.push(Sub { name, parent: 0, attrs: NONE, nodes: vec![] });
         let mut root =
             Scope { sub: 0, node_attrs: NONE, edge_attrs: NONE, starts: vec![], ends: vec![] };
         for &(kind, k, v) in cli {
-            let attr = (self.key(k.into()), Val { text: v.into(), html: false });
-            self.set(&mut root, kind, vec![attr]);
+            let key = self.key(k.into());
+            self.set(&mut root, kind, vec![(key, Val::plain(v))]);
         }
         self.body(root)
     }
 
     fn key(&mut self, name: Cow<'a, str>) -> u32 {
-        if let Some(&k) = self.keys.get(&name) {
-            return k;
+        let new = self.g.keys.len() as u32;
+        let k = *self.keys.entry(name.clone()).or_insert(new);
+        if k == new {
+            self.g.keys.push(name);
         }
-        let k = self.g.keys.len() as u32;
-        self.g.keys.push(name.clone());
-        self.keys.insert(name, k);
         k
     }
 
-    /// Changes the graph's own attributes (`G`), or the defaults for nodes or edges, from here on.
-    fn set(&mut self, s: &mut Scope, kind: char, attrs: Vec<(u32, Val<'a>)>) {
-        let mut head = match kind {
-            'G' => self.g.subs[s.sub as usize].attrs,
-            'N' => s.node_attrs,
-            _ => s.edge_attrs,
+    /// Changes the graph's own attributes, or the defaults for nodes or edges, from here on.
+    fn set(&mut self, s: &mut Scope, kind: &str, attrs: Vec<(u32, Val<'a>)>) {
+        let head = match kind {
+            "graph" | "G" => &mut self.g.subs[s.sub as usize].attrs,
+            "node" | "N" => &mut s.node_attrs,
+            _ => &mut s.edge_attrs,
         };
         for (k, v) in attrs {
-            self.g.replace(&mut head, k, v);
-        }
-        match kind {
-            'G' => self.g.subs[s.sub as usize].attrs = head,
-            'N' => s.node_attrs = head,
-            _ => s.edge_attrs = head,
+            self.g.lists.replace(head, k, v);
         }
     }
 
-    /// Statements up to the brace closing `root`. Nesting uses a stack, not recursion.
-    fn body(&mut self, root: Scope<'a>) -> Result<(), String> {
+    /// Statements up to the brace closing `s`. Nesting uses a stack, not recursion.
+    fn body(&mut self, mut s: Scope<'a>) -> Result<(), String> {
         let mut outer: Vec<Scope> = vec![];
-        let mut s = root;
         loop {
             // Whether an edge operator is waiting for its right side.
             let pending = !s.starts.is_empty();
             match self.lex.tok {
-                Tok::Sym(b'}') if !pending => {
-                    let Some(up) = outer.pop() else {
-                        return self.lex.next().map(|_| ());
-                    };
-                    let sub = std::mem::replace(&mut s, up).sub;
+                Tok::Is("}") if !pending => {
                     self.lex.next()?;
+                    let Some(up) = outer.pop() else { return Ok(()) };
+                    let sub = std::mem::replace(&mut s, up).sub;
                     s.starts.push(s.ends.len());
                     // Only edges read the members, so skip copying them otherwise.
-                    if s.starts.len() > 1 || matches!(self.lex.tok, Tok::Op(_)) {
+                    if s.starts.len() > 1 || matches!(self.lex.tok, Tok::Is("->" | "--")) {
                         s.ends.extend(self.g.subs[sub as usize].nodes.iter().map(|&n| (n, None)));
                     }
                 }
-                Tok::Sym(b'{') | Tok::Kw("subgraph") => {
-                    let mut name = Cow::Borrowed("");
-                    if self.lex.next()? != Tok::Sym(b'{') {
-                        if let Tok::Id(_) = self.lex.tok {
-                            name = self.lex.id()?.text;
-                        }
-                        if !self.lex.eat(b'{')? {
-                            return self.lex.fail("expected '{'");
-                        }
-                    }
+                Tok::Is("{" | "subgraph") => {
+                    let name = if self.lex.eat("subgraph")? { self.lex.name()? } else { "".into() };
+                    self.lex.expect("{")?;
                     let sub = self.subgraph(s.sub, name);
                     let inner = Scope { sub, starts: vec![], ends: vec![], ..s };
                     outer.push(std::mem::replace(&mut s, inner));
                     continue;
                 }
-                Tok::Sym(b';') if !pending => {
+                Tok::Is(";") if !pending => {
                     self.lex.next()?;
                     continue;
                 }
-                Tok::Kw(kind @ ("graph" | "node" | "edge")) if !pending => {
+                Tok::Is(kind @ ("graph" | "node" | "edge")) if !pending => {
                     self.lex.next()?;
-                    if self.lex.tok != Tok::Sym(b'[') {
+                    if self.lex.tok != Tok::Is("[") {
                         return self.lex.fail("expected '['");
                     }
                     let attrs = self.attr_lists()?;
-                    let kind = if kind == "graph" {
-                        'G'
-                    } else if kind == "node" {
-                        'N'
-                    } else {
-                        'E'
-                    };
                     self.set(&mut s, kind, attrs);
                     continue;
                 }
                 Tok::Id(_) => {
                     let id = self.lex.id()?.text;
-                    if !pending && self.lex.eat(b'=')? {
+                    if !pending && self.lex.eat("=")? {
                         let val = self.lex.id()?;
                         let key = self.key(id);
-                        self.set(&mut s, 'G', vec![(key, val)]);
+                        self.set(&mut s, "graph", vec![(key, val)]);
                         continue;
                     }
                     s.starts.push(s.ends.len());
                     self.node_ref(&mut s, id)?;
                     // `a, b -> c` lists several nodes in one operand.
-                    while self.lex.tok == Tok::Sym(b',') {
-                        self.lex.next()?;
+                    while self.lex.eat(",")? {
                         let id = self.lex.id()?.text;
                         self.node_ref(&mut s, id)?;
                     }
                 }
                 _ => return self.lex.fail("syntax error"),
             }
-            if let Tok::Op(arrow) = self.lex.tok {
-                if arrow != self.g.directed {
-                    let hint =
-                        if arrow { "'->' in an undirected graph" } else { "'--' in a digraph" };
-                    return self.lex.fail(hint);
+            if let Tok::Is(op @ ("->" | "--")) = self.lex.tok {
+                if (op == "->") != self.g.directed {
+                    let kind = if self.g.directed { "a digraph" } else { "an undirected graph" };
+                    return self.lex.fail(&format!("'{op}' in {kind}"));
                 }
                 self.lex.next()?;
                 continue;
             }
             let attrs = self.attr_lists()?;
-            self.finish(&mut s, attrs);
+            self.finish(&mut s, &attrs);
         }
     }
 
     /// Ends a node or edge statement.
-    fn finish(&mut self, s: &mut Scope<'a>, attrs: Vec<(u32, Val<'a>)>) {
+    fn finish(&mut self, s: &mut Scope<'a>, attrs: &[(u32, Val<'a>)]) {
         if s.starts.len() == 1 {
             for (n, _) in &s.ends {
-                let mut head = self.g.nodes[*n as usize].attrs;
-                for (k, v) in &attrs {
-                    self.g.push(&mut head, *k, v.clone());
+                for (k, v) in attrs {
+                    self.g.lists.push(&mut self.g.nodes[*n as usize].attrs, *k, v.clone());
                 }
-                self.g.nodes[*n as usize].attrs = head;
             }
         }
         s.starts.push(s.ends.len());
         for w in s.starts.windows(3) {
             for t in &s.ends[w[0]..w[1]] {
                 for h in &s.ends[w[1]..w[2]] {
-                    self.edge(s.edge_attrs, t, h, &attrs);
+                    self.edge(s.edge_attrs, t, h, attrs);
                 }
             }
         }
@@ -631,60 +521,45 @@ impl<'a> Parser<'a> {
         s.ends.clear();
     }
 
-    fn edge(
-        &mut self,
-        defaults: u32,
-        tail: &(u32, Option<Cow<'a, str>>),
-        head: &(u32, Option<Cow<'a, str>>),
-        attrs: &[(u32, Val<'a>)],
-    ) {
-        let mut e = Edge { tail: tail.0, head: head.0, attrs: defaults };
-        let mut at = self.g.edges.len();
+    fn edge(&mut self, defaults: u32, t: &End<'a>, h: &End<'a>, attrs: &[(u32, Val<'a>)]) {
+        let new = self.g.edges.len();
+        let mut at = new;
         if self.g.strict {
-            let mut pair = (e.tail, e.head);
-            if !self.g.directed && pair.0 > pair.1 {
-                pair = (pair.1, pair.0);
-            }
-            at = *self.pairs.entry(pair).or_insert(at as u32) as usize;
-            if let Some(old) = self.g.edges.get(at) {
-                e = Edge { ..*old };
-            }
+            let either_way = (t.0.min(h.0), t.0.max(h.0));
+            let pair = if self.g.directed { (t.0, h.0) } else { either_way };
+            at = *self.pairs.entry(pair).or_insert(new as u32) as usize;
         }
-        for (k, port) in [(K::tailport, &tail.1), (K::headport, &head.1)] {
+        if at == new {
+            self.g.edges.push(Edge { tail: t.0, head: h.0, attrs: defaults });
+        }
+        let list = &mut self.g.edges[at].attrs;
+        for (k, port) in [(K::tailport, &t.1), (K::headport, &h.1)] {
             if let Some(p) = port {
-                self.g.push(&mut e.attrs, k as u32, Val { text: p.clone(), html: false });
+                self.g.lists.push(list, k as u32, Val::plain(p.clone()));
             }
         }
         for (k, v) in attrs {
-            self.g.push(&mut e.attrs, *k, v.clone());
-        }
-        match self.g.edges.get_mut(at) {
-            Some(old) => *old = e,
-            None => self.g.edges.push(e),
+            self.g.lists.push(list, *k, v.clone());
         }
     }
 
     /// Finds or makes a node, puts it in the current subgraph and reads its `:port:compass`.
     fn node_ref(&mut self, s: &mut Scope<'a>, name: Cow<'a, str>) -> Result<(), String> {
-        let n = match self.names.get(&name) {
-            Some(&n) => n,
-            None => {
-                let n = self.g.nodes.len() as u32;
-                self.names.insert(name.clone(), n);
-                self.g.nodes.push(Node { name, attrs: s.node_attrs });
-                n
-            }
-        };
+        let new = self.g.nodes.len() as u32;
+        let n = *self.names.entry(name.clone()).or_insert(new);
+        if n == new {
+            self.g.nodes.push(Node { name, attrs: s.node_attrs });
+        }
         let mut sub = s.sub;
         while sub != 0 && self.members.insert((sub, n)) {
             self.g.subs[sub as usize].nodes.push(n);
             sub = self.g.subs[sub as usize].parent;
         }
         let mut port: Option<Cow<str>> = None;
-        while self.lex.eat(b':')? {
+        while self.lex.eat(":")? {
             let id = self.lex.id()?.text;
             port = Some(match port {
-                Some(p) => (p + ":") + id,
+                Some(p) => p + ":" + id,
                 None => id,
             });
         }
@@ -694,30 +569,28 @@ impl<'a> Parser<'a> {
 
     fn subgraph(&mut self, parent: u32, name: Cow<'a, str>) -> u32 {
         let new = self.g.subs.len() as u32;
+        let mut sub = new;
         if !name.is_empty() {
-            let id = *self.subs.entry((parent, name.clone())).or_insert(new);
-            if id != new {
-                return id;
-            }
+            sub = *self.subs.entry((parent, name.clone())).or_insert(new);
         }
-        let attrs = self.g.subs[parent as usize].attrs;
-        self.g.subs.push(Sub { name, parent, attrs, nodes: vec![] });
-        new
+        if sub == new {
+            let attrs = self.g.subs[parent as usize].attrs;
+            self.g.subs.push(Sub { name, parent, attrs, nodes: vec![] });
+        }
+        sub
     }
 
     /// `[a=b, c=d; e=f] [g=h]`.
     fn attr_lists(&mut self) -> Result<Vec<(u32, Val<'a>)>, String> {
         let mut out = vec![];
-        while self.lex.eat(b'[')? {
-            while !self.lex.eat(b']')? {
-                if self.lex.eat(b',')? || self.lex.eat(b';')? {
+        while self.lex.eat("[")? {
+            while !self.lex.eat("]")? {
+                if self.lex.eat(",")? || self.lex.eat(";")? {
                     continue;
                 }
                 let name = self.lex.id()?.text;
                 let key = self.key(name);
-                if !self.lex.eat(b'=')? {
-                    return self.lex.fail("expected '='");
-                }
+                self.lex.expect("=")?;
                 out.push((key, self.lex.id()?));
             }
         }
@@ -762,11 +635,8 @@ mod tests {
             [Some("box"), Some("circle"), Some("box"), None]
         );
         assert_eq!([0, 1, 2].map(|n| get(n, K::color)), [Some("blue"), Some("red"), None]);
-        let first = |e: &Edge| g.all_attrs(e.attrs).next().map(|a| a.1.text.to_string());
-        assert_eq!(
-            g.edges.iter().map(first).collect::<Vec<_>>(),
-            [Some("2".into()), Some("1".into())]
-        );
+        let first = |e: &Edge| g.all_attrs(e.attrs).next().unwrap().1.text.to_string();
+        assert_eq!(g.edges.iter().map(first).collect::<Vec<_>>(), ["2", "1"]);
         assert_eq!(g.subs[1].nodes, [1, 0]);
     }
 
@@ -781,15 +651,10 @@ mod tests {
         ] {
             assert_eq!(parse(src, &[]).err().as_deref(), Some(want));
         }
-        let deep = "digraph {".to_string() + &"{".repeat(200_000);
-        assert!(parse(&deep, &[]).is_err());
-        for (i, _) in
-            "strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }".char_indices()
-        {
-            let _ = parse(
-                &"strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }"[..i],
-                &[],
-            );
+        assert!(parse(&("digraph {".to_string() + &"{".repeat(200_000)), &[]).is_err());
+        let src = r#"strict graph g { a:b:c -- {d; e} [f="\"" + "h"] /* i */ <j> }"#;
+        for i in 0..src.len() {
+            assert!(parse(&src[..i], &[]).is_err() || i == 0);
         }
     }
 }

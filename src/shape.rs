@@ -115,7 +115,7 @@ impl Shape {
             (w, h) = (Some(d), Some(d));
         }
         let min = (w.unwrap_or(54.0), h.unwrap_or(36.0));
-        if a.get(K::fixedsize).is_some_and(|v| v == "shape" || crate::parse::truthy(v)) {
+        if a.get(K::fixedsize) == Some("shape") || a.flag(K::fixedsize, false) {
             return min;
         }
         let (mx, my) = match self.form {

@@ -1,7 +1,7 @@
 //! Turns a parsed graph into layout input, and a layout into output coordinates.
 use crate::{
     html::Html,
-    parse::{Attrs, Graph, K, Val, truthy},
+    parse::{Attrs, Graph, K, Val},
     shape::{Field, Form, Rect, Shape, margin},
     text::{Font, Names, Text},
     types::*,
@@ -176,7 +176,7 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
 }
 
 pub fn is_cluster(name: &str, a: &Attrs) -> bool {
-    name.starts_with("cluster") || a.get(K::cluster).is_some_and(truthy)
+    name.starts_with("cluster") || a.flag(K::cluster, false)
 }
 
 /// Escapes for subgraph `s`.

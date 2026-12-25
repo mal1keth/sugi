@@ -1,7 +1,7 @@
 //! The `plain` and `dot` output formats. Both count y upwards.
 use crate::{
     draw::{edge, number},
-    parse::{Attrs, Graph, K, Val},
+    parse::{Attrs, Graph, K, Val, bare},
     scene::Scene,
     types::{Layout, Pt},
 };
@@ -15,15 +15,7 @@ fn num(out: &mut String, x: f64) {
 
 /// Appends a DOT id, quoted if need be.
 fn id(out: &mut String, s: &str) {
-    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c >= '\u{80}';
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    let number = digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && digits.bytes().filter(|&b| b == b'.').count() < 2
-        && digits.bytes().any(|b| b.is_ascii_digit());
-    let keyword = ["node", "edge", "graph", "digraph", "subgraph", "strict"];
-    let keyword = keyword.iter().any(|k| k.eq_ignore_ascii_case(s));
-    let bare = s.chars().all(word) && !s.starts_with(|c: char| c.is_ascii_digit()) && !s.is_empty();
-    if (bare && !keyword) || number {
+    if bare(s) {
         out.push_str(s);
         return;
     }
