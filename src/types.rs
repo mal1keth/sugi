@@ -80,7 +80,8 @@ pub struct Layout {
     pub size: Pt,
 }
 
-/// What a layer slot holds. Indices are into `Input`.
+/// What a layer slot holds. Indices are into `Input`. An edge runs through the centre of its
+/// `Label` vertex; the label itself is centred between the vertex's left and right extents.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Node(u32),
@@ -100,12 +101,14 @@ pub struct Vertex {
     pub cluster: Option<u32>,
 }
 
-/// Joins vertices on consecutive ranks; `d*` are port x offsets.
+/// Joins vertices on consecutive ranks; `d*` are port x offsets. `count` is the number of input
+/// edges drawn along it (0 for links that only hold clusters together).
 #[derive(Clone, Copy, Debug)]
 pub struct Link {
     pub upper: u32,
     pub lower: u32,
     pub weight: i64,
+    pub count: u32,
     pub du: f64,
     pub dl: f64,
 }
@@ -117,9 +120,11 @@ pub struct Layers {
     pub links: Vec<Link>,
     /// Vertices of each rank, left to right. Set by `order`.
     pub ranks: Vec<Vec<u32>>,
-    /// `gaps[r]`: input ranks between layer `r` and `r + 1` (more than 1 where empty ranks collapsed).
+    /// `gaps[r]`: ranks between layer `r` and `r + 1`; ranks without a node or label have no layer.
+    /// Counted in half ranks if `layers::halved(input)`.
     pub gaps: Vec<u32>,
-    /// Vertices an edge visits, top to bottom. One entry for self-loops, the two ends for flat edges.
+    /// Vertices an edge visits, top to bottom. One entry for self-loops, tail and head for flat
+    /// edges (a flat label's vertex sits one half rank above, linked to both ends).
     /// Parallel edges share the same path.
     pub paths: Vec<Vec<u32>>,
 }
