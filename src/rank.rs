@@ -4,6 +4,7 @@
 //! variable around its members that want to be close.
 use crate::simplex::{Arc, HARD, solve};
 use crate::types::{Input, RankKind};
+use std::collections::BTreeSet;
 
 /// Pull between the top and bottom rank of a cluster, against edge weights.
 const CLUSTER_WEIGHT: i64 = 8;
@@ -11,9 +12,29 @@ const CLUSTER_WEIGHT: i64 = 8;
 /// Rank of each node; the smallest is 0. Edges may point up (reversed cycles) or be flat.
 pub fn assign(input: &Input) -> Vec<i64> {
     let n = input.nodes.len();
-    let (var, arcs) = constraints(input);
     let count = n + 2 + 2 * input.clusters.len();
-    let mut x = solve_by_level(count, &arcs);
+    let (var, edges, arcs) = constraints(input);
+    let attempt = |place: Vec<usize>| {
+        let mut arcs = arcs.clone();
+        let mut turned = false;
+        for a in arcs[..edges].iter_mut().filter(|a| place[a.u as usize] > place[a.v as usize]) {
+            (a.u, a.v) = (a.v, a.u);
+            turned = true;
+        }
+        let x = solve_by_level(count, &arcs);
+        let length = |a: &Arc| a.over as i128 * (x[a.v as usize] - x[a.u as usize]) as i128;
+        (arcs.iter().map(length).sum::<i128>(), turned, x, arcs)
+    };
+    // Depth-first order keeps the first node of a cycle on top, as readers expect, but can stretch
+    // a tangled graph to many times the height it needs.
+    let mut best = attempt(depth_first(n + 2, &arcs[..edges]));
+    if best.1 {
+        let other = attempt(greedy(n + 2, &arcs[..edges]));
+        if other.0 * 4 < best.0 * 3 {
+            best = other;
+        }
+    }
+    let (_, _, mut x, arcs) = best;
     balance(&mut x, &var[..n], &arcs);
     (0..n).map(|v| x[var[v]]).collect()
 }
@@ -26,9 +47,10 @@ fn find(set: &mut [usize], mut v: usize) -> usize {
     v
 }
 
-/// The variable of each node, and all terms of the problem. Variables are the nodes (one speaks
-/// for all that share a rank), the top and bottom rank, then a pair for each cluster.
-fn constraints(input: &Input) -> (Vec<usize>, Vec<Arc>) {
+/// The variable of each node, the number of edges that count, and all terms of the problem, those
+/// edges first. Variables are the nodes (one speaks for all that share a rank), the top and
+/// bottom rank, then a pair for each cluster.
+fn constraints(input: &Input) -> (Vec<usize>, usize, Vec<Arc>) {
     use RankKind::*;
     let n = input.nodes.len();
     let (top, bottom) = (n, n + 1);
@@ -64,7 +86,7 @@ fn constraints(input: &Input) -> (Vec<usize>, Vec<Arc>) {
             arcs.push(Arc { u: u as u32, v: v as u32, len: e.minlen.max(0), over, under: HARD });
         }
     }
-    break_cycles(n + 2, &mut arcs);
+    let edges = arcs.len();
 
     let mut keep = |u: usize, v: usize, len: i64, over: i64| {
         arcs.push(Arc { u: u as u32, v: v as u32, len, over, under: HARD });
@@ -94,7 +116,7 @@ fn constraints(input: &Input) -> (Vec<usize>, Vec<Arc>) {
             keep(border(c).1, border(p).1, 0, 0);
         }
     }
-    (var, arcs)
+    (var, edges, arcs)
 }
 
 /// Arcs leaving each node.
@@ -106,35 +128,90 @@ fn leaving(n: usize, arcs: &[Arc]) -> Vec<Vec<u32>> {
     out
 }
 
-/// Turns around every arc that closes a cycle in a depth-first walk in input order.
-fn break_cycles(n: usize, arcs: &mut [Arc]) {
+/// Arcs at each node.
+fn touching(n: usize, arcs: &[Arc]) -> Vec<Vec<u32>> {
+    let mut all = leaving(n, arcs);
+    arcs.iter().enumerate().for_each(|(i, a)| all[a.v as usize].push(i as u32));
+    all
+}
+
+/// Places in an order where only arcs that close a cycle in a depth-first walk lead back.
+fn depth_first(n: usize, arcs: &[Arc]) -> Vec<usize> {
     let out = leaving(n, arcs);
-    let mut open = vec![false; n];
     let mut next = vec![0; n];
+    let mut place = vec![0; n];
+    let mut last = n;
     let mut stack = Vec::new();
     for root in 0..n {
-        if next[root] > 0 {
-            continue;
+        if next[root] == 0 {
+            stack.push(root);
         }
-        stack.push(root);
         while let Some(&u) = stack.last() {
-            open[u] = true;
-            let Some(&i) = out[u].get(next[u]) else {
-                open[u] = false;
-                next[u] = usize::MAX;
-                stack.pop();
-                continue;
-            };
             next[u] += 1;
-            let a = &mut arcs[i as usize];
-            let v = a.v as usize;
-            if open[v] {
-                (a.u, a.v) = (a.v, a.u);
-            } else if next[v] == 0 {
-                stack.push(v);
+            match out[u].get(next[u] - 1) {
+                Some(&i) if next[arcs[i as usize].v as usize] == 0 => {
+                    stack.push(arcs[i as usize].v as usize);
+                }
+                Some(_) => (),
+                None => {
+                    last -= 1;
+                    place[u] = last;
+                    stack.pop();
+                }
             }
         }
     }
+    place
+}
+
+/// Places in an order with little weight leading back (Eades, Lin and Smyth): sources go first,
+/// sinks last, and when neither is left, the node with the most weight out over weight in.
+fn greedy(n: usize, arcs: &[Arc]) -> Vec<usize> {
+    let touching = touching(n, arcs);
+    // Weight in and out from nodes without a place. Even an edge without weight counts, or the
+    // top rank could end up below it.
+    let weight = |a: &Arc| a.over + 1;
+    let mut sums = vec![(0, 0); n];
+    for a in arcs {
+        sums[a.v as usize].0 += weight(a);
+        sums[a.u as usize].1 += weight(a);
+    }
+    let is_end = |s: (i64, i64)| s.0 == 0 || s.1 == 0;
+    let mut ends: Vec<usize> = (0..n).rev().filter(|&v| is_end(sums[v])).collect();
+    let mut rest: BTreeSet<_> = (0..n).map(|v| (sums[v].0 - sums[v].1, v)).collect();
+    let mut place = vec![usize::MAX; n];
+    let (mut first, mut last) = (0, n);
+    while let Some(v) = ends.pop().or_else(|| rest.first().map(|r| r.1)) {
+        if place[v] != usize::MAX {
+            continue;
+        }
+        rest.remove(&(sums[v].0 - sums[v].1, v));
+        if sums[v].1 == 0 {
+            last -= 1;
+            place[v] = last;
+        } else {
+            place[v] = first;
+            first += 1;
+        }
+        for &i in &touching[v] {
+            let a = &arcs[i as usize];
+            let w = (a.u ^ a.v) as usize ^ v;
+            if place[w] != usize::MAX {
+                continue;
+            }
+            rest.remove(&(sums[w].0 - sums[w].1, w));
+            if a.v as usize == w {
+                sums[w].0 -= weight(a);
+            } else {
+                sums[w].1 -= weight(a);
+            }
+            rest.insert((sums[w].0 - sums[w].1, w));
+            if is_end(sums[w]) {
+                ends.push(w);
+            }
+        }
+    }
+    place
 }
 
 /// Solves with arcs sorted by longest path from a source, which also is a first guess.
@@ -171,8 +248,7 @@ fn balance(x: &mut [i64], var: &[usize], arcs: &[Arc]) {
         crowd[x[v] as usize] += 1;
         size[v] += 1;
     }
-    let mut touching = leaving(x.len(), arcs);
-    arcs.iter().enumerate().for_each(|(i, a)| touching[a.v as usize].push(i as u32));
+    let touching = touching(x.len(), arcs);
     for v in (0..var.len()).filter(|&v| size[v] > 0) {
         let (mut low, mut high, mut pull) = (i64::MIN, i64::MAX, 0);
         for &i in &touching[v] {
@@ -223,6 +299,9 @@ mod tests {
     #[test]
     fn chains_cycles_and_flat() {
         assert_eq!(assign(&graph(3, &[(0, 1, 1), (1, 2, 1), (2, 0, 1), (1, 1, 1)])), [0, 1, 2]);
+        // Two nested cycles.
+        let x = assign(&graph(4, &[(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 1, 1), (3, 0, 1)]));
+        assert_eq!(x, [0, 1, 2, 3]);
         // 3 hangs from the end of the chain; 4 stands alone.
         assert_eq!(assign(&graph(5, &[(0, 1, 1), (1, 2, 1), (3, 2, 1)])), [0, 1, 2, 1, 0]);
         let mut g = graph(3, &[(0, 1, 1), (1, 2, 1)]);
@@ -271,5 +350,44 @@ mod tests {
         let mut crowd = [0; 5];
         x.iter().for_each(|&r| crowd[r as usize] += 1);
         assert_eq!((x[8], crowd.iter().max()), (4, Some(&3)));
+    }
+
+    #[test]
+    fn random_graphs_keep_every_promise() {
+        let mut state = 5u32;
+        let mut below = |n: usize| {
+            state = state.wrapping_mul(0x915f77f5).wrapping_add(0x3c6ef35f);
+            (state >> 8) as usize % n
+        };
+        for round in 0..300 {
+            let n = 2 + below(14);
+            let edges: Vec<_> =
+                (0..below(3 * n)).map(|_| (below(n), below(n), below(3) as i64)).collect();
+            let mut g = graph(n, &edges);
+            let pad = [0.0; 4];
+            g.clusters = [None, Some(0), None]
+                .map(|parent| ClusterIn { parent, pad, min_width: 0.0 })
+                .to_vec();
+            g.cluster_of = (0..n).map(|_| Some(below(4)).filter(|&c| c < 3)).collect();
+            // Distinct nodes, so that no two demands clash.
+            if round % 2 == 0 && n >= 6 {
+                use RankKind::*;
+                let top = if round % 4 == 0 { Source } else { Min };
+                g.rank_sets = vec![(top, vec![0]), (Same, vec![1, 2, 3]), (Sink, vec![4, 5])];
+            }
+            let x = assign(&g);
+            assert_eq!(x.iter().min(), Some(&0));
+            for &(u, v, _) in &edges {
+                let same = |s: &(RankKind, Vec<usize>)| s.1.contains(&u) && s.1.contains(&v);
+                let flat = u == v || g.rank_sets.iter().any(same);
+                assert_eq!(x[u] == x[v], flat, "{edges:?} {x:?}");
+            }
+            if !g.rank_sets.is_empty() {
+                let strict = i64::from(round % 4 == 0);
+                assert!(x[1] == x[2] && x[2] == x[3] && x[4] == x[5]);
+                assert!((1..n).all(|v| x[0] + strict <= x[v]));
+                assert!((0..n).all(|v| x[v] < x[4] || v == 4 || v == 5));
+            }
+        }
     }
 }
