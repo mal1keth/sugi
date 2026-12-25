@@ -671,8 +671,8 @@ mod tests {
         let clusters: Vec<ClusterIn> = (0..k)
             .map(|c| ClusterIn {
                 parent: (c > 0 && random(r, 2) == 0).then(|| random(r, c)),
-                margin: 8.0,
-                label: None,
+                pad: [8.0; 4],
+                min_width: 0.0,
             })
             .collect();
         let labels = random(r, 3) == 0;

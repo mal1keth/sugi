@@ -38,7 +38,7 @@ pub struct Shape {
 fn ngon(n: u32) -> (Form, f64) {
     let n = n.clamp(3, 100);
     let corner = |k: u32| (PI * (0.5 + (2 * k + 1) as f64 / n as f64)).sin_cos();
-    let points: Vec<Pt> = (0..n).map(|k| corner(k)).map(|(y, x)| (x, y)).collect();
+    let points: Vec<Pt> = (0..n).map(corner).map(|(y, x)| (x, y)).collect();
     (stretch(points), 1.0 / (PI / n as f64).cos())
 }
 

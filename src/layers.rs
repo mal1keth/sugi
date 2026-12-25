@@ -263,8 +263,9 @@ mod tests {
     fn clusters_have_no_holes() {
         let mut g = graph(4, vec![edge(1, 2), edge(2, 3)]);
         g.cluster_of = vec![Some(1), None, None, Some(1)];
-        g.clusters =
-            [None, Some(0)].map(|parent| ClusterIn { parent, margin: 8.0, label: None }).to_vec();
+        g.clusters = [None, Some(0)]
+            .map(|parent| ClusterIn { parent, pad: [8.0; 4], min_width: 0.0 })
+            .to_vec();
         let l = build(&g, &[0, 1, 2, 3]);
         let spines: Vec<_> = l.verts[4..].iter().map(|v| (v.kind, v.rank)).collect();
         assert_eq!(spines, [(Kind::Spine(1), 1), (Kind::Spine(1), 2)]);
