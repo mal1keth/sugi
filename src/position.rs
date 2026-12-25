@@ -16,9 +16,10 @@ pub struct Coords {
     pub verts: Vec<Pt>,
     pub clusters: Vec<(Pt, Pt)>,
     pub size: Pt,
+    /// Half the height of each layer vertex.
+    pub tall: Vec<f64>,
     /// Top and bottom of the nodes on each layer.
-    pub bands: Vec<(f64, f64)>,
-    pub parents: Vec<Option<u32>>,
+    pub bands: Vec<Span>,
 }
 
 /// Pull between the borders of a cluster, against link weights.
@@ -40,110 +41,70 @@ pub fn place(input: &Input, layers: &Layers) -> Coords {
 }
 
 fn place_with(limit: f64, slices: [usize; 2], input: &Input, layers: &Layers) -> Coords {
-    let (y, bands, cluster_y) = heights(input, layers);
-    let (x, cluster_x) = columns(limit, slices, input, layers);
-    let mut left = 0f64;
-    let mut right = 0f64;
-    let mut bottom = bands.last().map_or(0.0, |b| b.1);
-    let outer = |v: usize| (x[v] - layers.verts[v].left, x[v] + layers.verts[v].right);
-    let ends = layers.ranks.iter().filter_map(|r| Some((*r.first()?, *r.last()?)));
-    for (l, r) in ends.map(|(a, b)| (outer(a as usize).0, outer(b as usize).1)) {
-        left = left.min(l);
-        right = right.max(r);
-    }
-    for (x, y) in cluster_x.iter().zip(&cluster_y) {
-        left = left.min(x.0);
-        right = right.max(x.1);
-        bottom = bottom.max(y.1);
-    }
+    let (x, across) = columns(limit, slices, input, layers);
+    let (y, tall, bands, down) = heights(input, layers);
+    let ends = layers.verts.iter().zip(&x).map(|(v, x)| (x - v.left, x + v.right));
+    let ends = ends.chain(across.iter().copied());
+    let (left, right) = ends.fold((0f64, 0f64), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+    let bottom = bands.iter().chain(&down).fold(0f64, |y, b| y.max(b.1));
     let verts = layers.verts.iter().zip(&x).map(|(v, x)| (x - left, y[v.rank as usize])).collect();
-    let clusters = cluster_x.iter().zip(&cluster_y);
-    let clusters = clusters.map(|(x, y)| ((x.0 - left, y.0), (x.1 - left, y.1))).collect();
-    Coords {
-        verts,
-        clusters,
-        size: (right - left, bottom),
-        bands,
-        parents: input.clusters.iter().map(|c| c.parent.map(|p| p as u32)).collect(),
-    }
+    let boxes = across.iter().zip(&down);
+    let clusters = boxes.map(|(x, y)| ((x.0 - left, y.0), (x.1 - left, y.1))).collect();
+    Coords { verts, clusters, size: (right - left, bottom), tall, bands }
 }
 
 type Span = (f64, f64);
 
-/// Centre line and node band of each layer, and the top and bottom of each cluster.
-fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>, Vec<Span>) {
-    let n = layers.ranks.len();
-    let mut half = vec![0f64; n];
-    // First and last layer of each cluster, and the extent beyond those layers' centre lines.
-    let mut span = vec![(u32::MAX, 0u32); input.clusters.len()];
-    let mut reach = vec![(0f64, 0f64); input.clusters.len()];
-    let tall = |k: Kind| match k {
+/// Centre line of each layer, half the height of each vertex, and the top and bottom of the nodes
+/// on each layer and of each cluster.
+fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<f64>, Vec<Span>, Vec<Span>) {
+    let tall = layers.verts.iter().map(|v| match v.kind {
         Kind::Node(i) => input.nodes[i as usize].1 / 2.0,
         Kind::Label(e) => input.edges[e as usize].label.map_or(0.0, |l| l.1 / 2.0),
         _ => 0.0,
+    });
+    let tall: Vec<f64> = tall.collect();
+    let mut half = vec![0f64; layers.ranks.len()];
+    // The outermost layer of each cluster (upwards negated) and the extent beyond its centre line.
+    let mut ends = vec![[(i64::MIN, 0f64); 2]; input.clusters.len()];
+    let raise = |ends: &mut [(i64, f64); 2], new: [(i64, f64); 2]| {
+        for (end, new) in ends.iter_mut().zip(new).filter(|(end, new)| new > *end) {
+            *end = new;
+        }
     };
-    for v in &layers.verts {
-        half[v.rank as usize] = half[v.rank as usize].max(tall(v.kind));
+    for (v, &tall) in layers.verts.iter().zip(&tall) {
+        half[v.rank as usize] = half[v.rank as usize].max(tall);
         if let Some(c) = v.cluster {
-            let s = &mut span[c as usize];
-            *s = (s.0.min(v.rank), s.1.max(v.rank));
+            raise(&mut ends[c as usize], [(-i64::from(v.rank), tall), (i64::from(v.rank), tall)]);
         }
     }
-    let parent = |c: usize| input.clusters[c].parent;
-    for c in (0..span.len()).rev() {
-        if let Some(p) = parent(c) {
-            span[p] = (span[p].0.min(span[c].0), span[p].1.max(span[c].1));
-        }
-    }
-    for v in &layers.verts {
-        if let Some(c) = v.cluster.map(|c| c as usize) {
-            if v.rank == span[c].0 {
-                reach[c].0 = reach[c].0.max(tall(v.kind));
-            }
-            if v.rank == span[c].1 {
-                reach[c].1 = reach[c].1.max(tall(v.kind));
-            }
-        }
-    }
-    let mut above = half.clone();
-    let mut below = half.clone();
-    for c in (0..span.len()).rev() {
-        if span[c].0 == u32::MAX {
-            continue;
-        }
+    let (mut above, mut below) = (half.clone(), half.clone());
+    for c in (0..ends.len()).rev().filter(|&c| ends[c][0].0 > i64::MIN).collect::<Vec<_>>() {
         let [_, top, _, bottom] = input.clusters[c].pad;
-        reach[c].0 += top;
-        reach[c].1 += bottom;
-        let (first, last) = (span[c].0 as usize, span[c].1 as usize);
-        above[first] = above[first].max(reach[c].0);
-        below[last] = below[last].max(reach[c].1);
-        if let Some(p) = parent(c) {
-            if span[p].0 == span[c].0 {
-                reach[p].0 = reach[p].0.max(reach[c].0);
-            }
-            if span[p].1 == span[c].1 {
-                reach[p].1 = reach[p].1.max(reach[c].1);
-            }
+        ends[c][0].1 += top;
+        ends[c][1].1 += bottom;
+        let [(first, up), (last, down)] = ends[c];
+        above[-first as usize] = above[-first as usize].max(up);
+        below[last as usize] = below[last as usize].max(down);
+        if let Some(p) = input.clusters[c].parent {
+            let new = ends[c];
+            raise(&mut ends[p], new);
         }
     }
     let ranksep = if halved(input) { input.ranksep / 2.0 } else { input.ranksep };
-    let mut y = Vec::with_capacity(n);
-    for r in 0..n {
-        y.push(if r == 0 {
-            above[0]
-        } else {
-            let sep = ranksep * f64::from(layers.gaps.get(r - 1).map_or(1, |g| *g).max(1));
-            let nodes = half[r - 1] + sep.max(MIN_GAP) + half[r];
-            y[r - 1] + nodes.max(below[r - 1] + MIN_GAP + above[r])
-        });
+    let mut y: Vec<f64> = above.first().copied().into_iter().collect();
+    for r in 1..half.len() {
+        let sep = ranksep * f64::from(layers.gaps.get(r - 1).map_or(1, |g| *g).max(1));
+        let nodes = half[r - 1] + sep.max(MIN_GAP) + half[r];
+        y.push(y[r - 1] + nodes.max(below[r - 1] + MIN_GAP + above[r]));
     }
     let bands = y.iter().zip(&half).map(|(y, h)| (y - h, y + h)).collect();
-    let boxes = span.iter().zip(&reach).map(|(s, r)| match s.0 {
-        u32::MAX => (0.0, 0.0),
-        _ => (y[s.0 as usize] - r.0, y[s.1 as usize] + r.1),
+    let boxes = ends.iter().map(|&[(first, up), (last, down)]| match first {
+        i64::MIN => (0.0, 0.0),
+        _ => (y[-first as usize] - up, y[last as usize] + down),
     });
     let boxes = boxes.collect();
-    (y, bands, boxes)
+    (y, tall, bands, boxes)
 }
 
 /// Sweeps over all rows.
@@ -182,7 +143,7 @@ fn columns(
     }
     let mut sweeper = Sweeper::new(n, &arcs, first);
     let mut x = vec![0; n];
-    let block = leaves(&arcs, &base, &sweeper.terms);
+    let block = neighbours(&arcs, &base, &sweeper.terms);
     // Trees are easy to solve if numbered along their branches, and hard to get right by sweeps.
     let forest = input.edges.len() * 10 <= input.nodes.len() * 11;
     let work = n as f64 * (n as f64 / layers.ranks.len().max(1) as f64).sqrt();
@@ -214,15 +175,17 @@ fn columns(
 /// The variable each variable moves with (perhaps itself), and its distance from that.
 type Block = Vec<(u32, i64)>;
 
-/// Joins leaves of one parent that stand side by side: closing gaps between them never costs.
-fn leaves(arcs: &[Arc], base: &[i64], terms: &Terms) -> Block {
+/// Joins what can go side by side at no cost: leaves of one parent, and vertices without links.
+/// Long rows of the latter make deep trees in the solver.
+fn neighbours(arcs: &[Arc], base: &[i64], terms: &Terms) -> Block {
     let mut block: Block = (0..base.len() as u32).map(|v| (v, 0)).collect();
-    for (a, u, v) in arcs.iter().map(|a| (a, a.u as usize, a.v as usize)) {
-        if let ([s], [t]) = (terms.all(u), terms.all(v))
-            && a.under >= HARD
-            && s.to == t.to
-            && s.off + base[u] == t.off + base[v]
-        {
+    for (u, v) in arcs.iter().take_while(|a| a.over == 0).map(|a| (a.u as usize, a.v as usize)) {
+        let join = match (terms.all(u), terms.all(v)) {
+            (_, []) => true,
+            ([s], [t]) => s.to == t.to && s.off + base[u] == t.off + base[v],
+            _ => false,
+        };
+        if join {
             block[v] = block[u];
         }
     }
@@ -272,8 +235,6 @@ fn walk(n: usize, terms: &Terms) -> Vec<u32> {
 /// vertical slices of that many, each half over the next, and moves the blocks of one slice at a
 /// time, which still never makes things worse.
 ///
-/// Vertices without links cannot change the optimum, but long rows of them slow the solver down:
-/// the arcs before and after are joined, and they are put back afterwards.
 /// The solver likes arcs that are close in the graph to be listed close together: row by row, or
 /// by `number` if given.
 fn improve(
@@ -284,53 +245,30 @@ fn improve(
     size: usize,
     x: &mut [i64],
 ) {
-    // The nearest linked variable on the left and the distance from it, if there is one.
-    let mut from = vec![None; x.len()];
-    for a in arcs.iter().filter(|a| a.over > 0 || a.under < HARD) {
-        for v in [block[a.u as usize].0, block[a.v as usize].0] {
-            from[v as usize] = Some((v, 0));
-        }
-    }
-    let linked: Vec<bool> = from.iter().map(Option::is_some).collect();
     let mut kept: Vec<Arc> = Vec::with_capacity(arcs.len());
     let mut last = vec![usize::MAX; x.len()];
     for a in arcs {
         let ((u, du), (v, dv)) = (block[a.u as usize], block[a.v as usize]);
-        let left = from[u as usize].map(|(w, len)| (w, len + a.len + du - dv));
-        if !linked[v as usize] {
-            from[v as usize] = left;
-        } else if let Some((u, len)) = left.filter(|_| u != v) {
-            if a.over == 0 && a.under >= HARD {
-                // Blocks stay neighbours for many rows.
-                match kept.get_mut(last[u as usize]) {
-                    Some(k) if k.v == v => {
-                        k.len = k.len.max(len);
-                        continue;
-                    }
-                    _ => last[u as usize] = kept.len(),
+        let len = a.len + du - dv;
+        if u != v && a.over == 0 && a.under >= HARD {
+            // Blocks stay neighbours for many rows.
+            match kept.get_mut(last[u as usize]) {
+                Some(k) if k.v == v => {
+                    k.len = k.len.max(len);
+                    continue;
                 }
+                _ => last[u as usize] = kept.len(),
             }
+        }
+        if u != v {
             kept.push(Arc { u, v, len, ..*a });
         }
     }
     if let Some(number) = number {
         kept.sort_by_key(|a| number[a.u as usize].min(number[a.v as usize]));
     }
-    let mut moving: Vec<u32> = (0..x.len() as u32).filter(|&v| linked[v as usize]).collect();
-    solve_slices(&kept, &mut moving, base, size, x);
-    for (v, &(to, d)) in block.iter().enumerate().filter(|(_, b)| linked[b.0 as usize]) {
-        x[v] = x[to as usize] + d;
-    }
-    let free = |v: u32| block[v as usize].0 == v && !linked[v as usize];
-    for a in arcs.iter().filter(|a| free(a.v) && from[a.v as usize].is_some()) {
-        x[a.v as usize] = x[a.u as usize] + a.len;
-    }
-    for a in arcs.iter().rev().filter(|a| free(a.u) && from[a.u as usize].is_none()) {
-        x[a.u as usize] = x[a.v as usize] - a.len;
-    }
-}
-
-fn solve_slices(arcs: &[Arc], moving: &mut [u32], base: &[i64], size: usize, x: &mut [i64]) {
+    let leads = |v: &u32| block[*v as usize].0 == *v;
+    let mut moving: Vec<u32> = (0..x.len() as u32).filter(leads).collect();
     // Slice `s` holds the halves `s` and `s + 1`.
     let mut half = moving.len().max(1);
     if half > size {
@@ -338,49 +276,71 @@ fn solve_slices(arcs: &[Arc], moving: &mut [u32], base: &[i64], size: usize, x: 
         half = size / 2;
     }
     let slices = moving.len().div_ceil(half).max(2) - 1;
-    let mut part = vec![0usize; x.len()];
+    let mut part = vec![0; x.len()];
     for (i, &v) in moving.iter().enumerate() {
         part[v as usize] = i / half;
     }
-    // Arcs by slice; an arc can matter to four.
-    let slices_of = |a: &Arc| {
-        let (s, t) = (part[a.u as usize], part[a.v as usize]);
-        let (s, t) = (s.min(t), s.max(t));
-        let near = [s.wrapping_sub(1), s, if t > s + 1 { t - 1 } else { slices }];
-        near.into_iter().chain([if t > s { t } else { slices }]).filter(move |&s| s < slices)
-    };
-    let mut first = vec![0u32; slices + 2];
-    arcs.iter().flat_map(slices_of).for_each(|s| first[s + 2] += 1);
-    for s in 2..slices + 2 {
-        first[s] += first[s - 1];
-    }
-    let mut list = vec![0u32; first[slices + 1] as usize];
-    for (i, a) in arcs.iter().enumerate() {
-        for s in slices_of(a) {
-            list[first[s + 1] as usize] = i as u32;
-            first[s + 1] += 1;
-        }
-    }
+    let by_slice = Lists::new(slices, || {
+        (0..).zip(&kept).flat_map(|(i, a): (u32, _)| {
+            let (s, t) = (part[a.u as usize], part[a.v as usize]);
+            let (s, t) = (s.min(t), s.max(t));
+            let near = [s.wrapping_sub(1), s, t.wrapping_sub(1), t].into_iter().enumerate();
+            let near = near.filter(move |&(k, near)| near < slices && (k < 2 || near > s));
+            near.map(move |(_, near)| (near, i))
+        })
+    });
     let mut id = vec![0u32; x.len()];
-    let mut local = Vec::new();
     for s in 0..slices {
         let inside = &moving[s * half..moving.len().min((s + 2) * half)];
         for (&v, i) in inside.iter().zip(1..) {
             id[v as usize] = i;
         }
         // Everything outside is variable 0, at place 0.
-        local.clear();
-        local.extend(list[first[s] as usize..first[s + 1] as usize].iter().map(|&i| {
-            let a = arcs[i as usize];
+        let local = by_slice.of(s).iter().map(|&i| {
+            let a = kept[i as usize];
             let (u, v) = (id[a.u as usize], id[a.v as usize]);
             let fixed = |i: u32, v: u32| if i == 0 { x[v as usize] } else { 0 };
             Arc { u, v, len: a.len + fixed(u, a.u) - fixed(v, a.v), ..a }
-        }));
-        let best = solve(inside.len() + 1, &local);
+        });
+        let best = solve(inside.len() + 1, &local.collect::<Vec<_>>());
         for &v in inside {
             x[v as usize] = best[id[v as usize] as usize] - best[0];
             id[v as usize] = 0;
         }
+    }
+    for (v, &(to, d)) in block.iter().enumerate() {
+        x[v] = x[to as usize] + d;
+    }
+}
+
+/// Lists of items in one array.
+struct Lists<T> {
+    first: Vec<u32>,
+    items: Vec<T>,
+}
+
+impl<T: Copy + Default> Lists<T> {
+    /// Collects `n` lists from (list, item) pairs, which are gone through twice.
+    fn new<I: Iterator<Item = (usize, T)>>(n: usize, pairs: impl Fn() -> I) -> Self {
+        let mut first = vec![0u32; n + 2];
+        pairs().for_each(|(i, _)| first[i + 2] += 1);
+        for i in 2..n + 2 {
+            first[i] += first[i - 1];
+        }
+        let mut items = vec![T::default(); first[n + 1] as usize];
+        for (i, item) in pairs() {
+            items[first[i + 1] as usize] = item;
+            first[i + 1] += 1;
+        }
+        Lists { first, items }
+    }
+
+    fn of(&self, i: usize) -> &[T] {
+        self.range(i, i + 1)
+    }
+
+    fn range(&self, from: usize, to: usize) -> &[T] {
+        &self.items[self.first[from] as usize..self.first[to] as usize]
     }
 }
 
@@ -487,50 +447,31 @@ fn constraints(
     (arcs, least)
 }
 
-/// The hard arcs as a graph, with its variables in topological order.
+/// The hard arcs out of each variable, and the variables in topological order.
 struct Order {
     order: Vec<u32>,
-    first: Vec<u32>,
-    next: Vec<(u32, i64)>,
+    next: Lists<(u32, i64)>,
 }
 
 impl Order {
     /// `None` if the arcs form a cycle.
     fn new(n: usize, arcs: &[Arc]) -> Option<Order> {
-        let mut first = vec![0u32; n + 2];
-        let mut waiting = vec![0u32; n];
         let hard = || arcs.iter().filter(|a| a.under >= HARD);
-        for a in hard() {
-            first[a.u as usize + 2] += 1;
-            waiting[a.v as usize] += 1;
-        }
-        for i in 2..n + 2 {
-            first[i] += first[i - 1];
-        }
-        let mut next = vec![(0, 0); first[n + 1] as usize];
-        for a in hard() {
-            let at = &mut first[a.u as usize + 1];
-            next[*at as usize] = (a.v, a.len);
-            *at += 1;
-        }
-        let order = (0..n as u32).filter(|&v| waiting[v as usize] == 0).collect();
-        let mut dag = Order { order, first, next };
+        let next = Lists::new(n, || hard().map(|a| (a.u as usize, (a.v, a.len))));
+        let mut waiting = vec![0u32; n];
+        hard().for_each(|a| waiting[a.v as usize] += 1);
+        let mut order: Vec<u32> = (0..n as u32).filter(|&v| waiting[v as usize] == 0).collect();
         let mut i = 0;
-        while let Some(&u) = dag.order.get(i) {
+        while let Some(&u) = order.get(i) {
             i += 1;
-            for k in dag.range(u) {
-                let v = dag.next[k].0;
+            for &(v, _) in next.of(u as usize) {
                 waiting[v as usize] -= 1;
                 if waiting[v as usize] == 0 {
-                    dag.order.push(v);
+                    order.push(v);
                 }
             }
         }
-        (i == n).then_some(dag)
-    }
-
-    fn range(&self, u: u32) -> std::ops::Range<usize> {
-        self.first[u as usize] as usize..self.first[u as usize + 1] as usize
+        (i == n).then_some(Order { order, next })
     }
 
     /// Moves variables apart until every arc holds: halfway between pushing to the right only and
@@ -540,12 +481,12 @@ impl Order {
         left[borders..].fill(FAR);
         right[borders..].fill(-FAR);
         for &u in &self.order {
-            for &(v, len) in &self.next[self.range(u)] {
+            for &(v, len) in self.next.of(u as usize) {
                 right[v as usize] = right[v as usize].max(right[u as usize] + len);
             }
         }
         for &u in self.order.iter().rev() {
-            for &(v, len) in &self.next[self.range(u)] {
+            for &(v, len) in self.next.of(u as usize) {
                 left[u as usize] = left[u as usize].min(left[v as usize] - len);
             }
         }
@@ -560,7 +501,7 @@ struct Sweeper {
     /// First variable of each row, then the end of the last.
     first: Vec<usize>,
     terms: Terms,
-    heap: Breaks,
+    breaks: Breaks,
     /// Places found by `settle`.
     out: Vec<i64>,
 }
@@ -571,14 +512,13 @@ impl Sweeper {
         for (r, w) in (0..).zip(first.windows(2)) {
             row[w[0]..w[1]].fill(r);
         }
-        Sweeper { terms: Terms::new(&row, arcs), first, heap: Breaks::default(), out: vec![] }
+        Sweeper { terms: Terms::new(&row, arcs), first, breaks: Breaks::default(), out: vec![] }
     }
 
     /// A good first guess: each row follows the one above, then the one below, several times
     /// over, minding the other side more and more. Ignores borders.
     fn guess(&mut self, x: &mut [i64]) {
         let rows = self.first.len() - 1;
-        let mut best = (i64::MAX, Vec::new());
         for round in 0..ROUNDS {
             for r in 0..rows {
                 if round % 2 == 0 {
@@ -587,12 +527,7 @@ impl Sweeper {
                     self.shift(rows - 1 - r, [round, ROUNDS, 0, 0], x);
                 }
             }
-            let cost = (0..x.len()).map(|v| cost(self.terms.of(v, UP), x[v], x)).sum();
-            if cost < best.0 {
-                best = (cost, x.to_vec());
-            }
         }
-        x.copy_from_slice(&best.1);
     }
 
     /// Improves a layout with clusters, giving their borders some slack between sweeps. Vertices
@@ -667,26 +602,27 @@ impl Sweeper {
     /// `scale` weighs terms up, down and level, and staying put. Of equal optima takes the
     /// leftmost, or the rightmost if `s` is -1.
     ///
-    /// Isotonic L1 regression, walking the row along `s`: `heap` holds the breakpoints left of
+    /// Isotonic L1 regression, walking the row along `s`: `breaks` holds the breakpoints left of
     /// the optimum of the least cost so far as a function of the last place.
     fn settle(&mut self, r: usize, scale: [i64; 4], s: i64, x: &[i64]) {
         let row = self.first[r]..self.first[r + 1];
-        self.heap.clear();
+        self.breaks.sorted.clear();
+        self.breaks.rest.clear();
         self.out.clear();
         for i in 0..row.len() {
             let v = if s > 0 { row.start + i } else { row.end - 1 - i };
             let mut pull = scale[3];
             if pull > 0 {
-                self.heap.push(s * x[v], 2 * pull);
+                self.breaks.push(s * x[v], 2 * pull);
             }
             for (side, scale) in [UP, DOWN, LEVEL].into_iter().zip(scale).filter(|s| s.1 > 0) {
                 for t in self.terms.of(v, side) {
-                    let place = s * (x[t.to as usize] + t.off);
-                    self.heap.push(place, (t.over + t.under) * scale);
+                    self.breaks.push(s * (x[t.to as usize] + t.off), (t.over + t.under) * scale);
                     pull += if s > 0 { t.over } else { t.under } * scale;
                 }
             }
-            self.out.push(self.heap.cut(pull));
+            // The slope right of the optimum is 0: cut off as much as was added there.
+            self.out.push(self.breaks.cut(pull));
         }
         // Nothing holds the first few: they stay next to the one that follows.
         let mut at = i64::MAX;
@@ -702,7 +638,8 @@ impl Sweeper {
     }
 }
 
-/// Breakpoints of a convex function, largest first out. Most arrive in order and go on a stack.
+/// Breakpoints of a convex function and the change of slope there. Most arrive in order and go on
+/// a stack, which is twice as fast as a heap alone.
 #[derive(Default)]
 struct Breaks {
     sorted: Vec<(i64, i64)>,
@@ -710,33 +647,25 @@ struct Breaks {
 }
 
 impl Breaks {
-    fn clear(&mut self) {
-        self.sorted.clear();
-        self.rest.clear();
-    }
-
-    fn push(&mut self, place: i64, weight: i64) {
+    fn push(&mut self, place: i64, slope: i64) {
         match self.sorted.last_mut() {
-            Some(top) if place == top.0 => top.1 += weight,
-            Some(top) if place < top.0 => self.rest.push((place, weight)),
-            _ => self.sorted.push((place, weight)),
+            Some(top) if place == top.0 => top.1 += slope,
+            Some(top) if place < top.0 => self.rest.push((place, slope)),
+            _ => self.sorted.push((place, slope)),
         }
     }
 
-    /// Removes `weight` from the largest breakpoints and returns the largest left.
-    fn cut(&mut self, mut weight: i64) -> i64 {
+    /// Takes `slope` off the end and returns the last breakpoint left.
+    fn cut(&mut self, mut slope: i64) -> i64 {
         loop {
-            let stack = self.sorted.last().map_or(i64::MIN, |t| t.0);
-            let top = self.rest.peek().map_or(stack, |t| t.0.max(stack));
-            if weight == 0 || top == i64::MIN {
-                return top;
+            let rest = self.rest.peek() > self.sorted.last();
+            let last = if rest { self.rest.pop() } else { self.sorted.pop() };
+            let Some((place, have)) = last else { return i64::MIN };
+            if have > slope {
+                self.push(place, have - slope);
+                return place;
             }
-            let from = if stack == top { self.sorted.pop() } else { self.rest.pop() };
-            let left = from.map_or(0, |t| t.1) - weight;
-            if left > 0 {
-                self.push(top, left);
-            }
-            weight = (-left).max(0);
+            slope -= have;
         }
     }
 }
@@ -762,12 +691,9 @@ const UP: usize = 0;
 const DOWN: usize = 1;
 const LEVEL: usize = 2;
 
-/// Terms of each variable: to the row above, the row below, and then its own row or a border.
-struct Terms {
-    /// Three slots per variable.
-    first: Vec<u32>,
-    list: Vec<Term>,
-}
+/// Terms of each variable, in three lists: to the row above, the row below, and to its own row or
+/// a border.
+struct Terms(Lists<Term>);
 
 impl Terms {
     /// `row` is -1 for borders.
@@ -778,34 +704,22 @@ impl Terms {
             3 * v as usize + side
         };
         // Rows are kept in order anyway.
-        let within = |a: &Arc| row[a.u as usize] == row[a.v as usize] && row[a.u as usize] >= 0;
-        let arcs = || arcs.iter().filter(|a| a.under < HARD || !within(a));
-        let mut first = vec![0u32; 3 * row.len() + 2];
-        for a in arcs() {
-            first[slot(a.u, a.v) + 2] += 1;
-            first[slot(a.v, a.u) + 2] += 1;
-        }
-        for i in 2..first.len() {
-            first[i] += first[i - 1];
-        }
-        let mut list = vec![Term::default(); first[first.len() - 1] as usize];
-        let mut add = |slot: usize, term: Term| {
-            list[first[slot + 1] as usize] = term;
-            first[slot + 1] += 1;
-        };
-        for a in arcs() {
-            add(slot(a.v, a.u), Term { to: a.u, off: a.len, over: a.over, under: a.under });
-            add(slot(a.u, a.v), Term { to: a.v, off: -a.len, over: a.under, under: a.over });
-        }
-        Terms { first, list }
+        let within = |a: &&Arc| row[a.u as usize] == row[a.v as usize] && row[a.u as usize] >= 0;
+        Terms(Lists::new(3 * row.len(), || {
+            arcs.iter().filter(|a| a.under < HARD || !within(a)).flat_map(|a| {
+                let back = Term { to: a.u, off: a.len, over: a.over, under: a.under };
+                let ahead = Term { to: a.v, off: -a.len, over: a.under, under: a.over };
+                [(slot(a.v, a.u), back), (slot(a.u, a.v), ahead)]
+            })
+        }))
     }
 
     fn of(&self, v: usize, side: usize) -> &[Term] {
-        &self.list[self.first[3 * v + side] as usize..self.first[3 * v + side + 1] as usize]
+        self.0.of(3 * v + side)
     }
 
     fn all(&self, v: usize) -> &[Term] {
-        &self.list[self.first[3 * v] as usize..self.first[3 * v + 3] as usize]
+        self.0.range(3 * v, 3 * v + 3)
     }
 }
 
@@ -891,7 +805,7 @@ pub mod tests {
                 for (v, &(x, y)) in layers.verts.iter().zip(&at.verts) {
                     let mut home = v.cluster;
                     while home.is_some_and(|h| h > c as u32) {
-                        home = at.parents[home.unwrap() as usize];
+                        home = input.clusters[home.unwrap() as usize].parent.map(|p| p as u32);
                     }
                     if home == Some(c as u32) {
                         assert!(x0 <= x - v.left && x + v.right <= x1, "seed {seed}");

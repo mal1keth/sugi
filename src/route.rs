@@ -93,8 +93,6 @@ const BORDER: u32 = u32::MAX - 1;
 
 /// What each vertex sees on its layer, to the left and to the right.
 struct View {
-    /// Half the height of nodes and labels.
-    tall: Vec<f64>,
     /// Nodes with empty corners.
     round: Vec<bool>,
     /// How far it can see at its centre line, and what is there.
@@ -109,18 +107,12 @@ struct View {
 impl View {
     fn new(input: &Input, layers: &Layers, at: &Coords) -> View {
         let n = layers.verts.len();
-        let tall = layers.verts.iter().map(|v| match v.kind {
-            Kind::Node(i) => input.nodes[i as usize].1 / 2.0,
-            Kind::Label(e) => input.edges[e as usize].label.map_or(0.0, |l| l.1 / 2.0),
-            _ => 0.0,
-        });
         // Self-loops fill the corners.
         let round = |v: &Vertex| match v.kind {
             Kind::Node(i) => input.round.get(i as usize).is_some_and(|&r| r) && v.left == v.right,
             _ => false,
         };
         let mut view = View {
-            tall: tall.collect(),
             round: layers.verts.iter().map(round).collect(),
             free: vec![(f64::NEG_INFINITY, f64::INFINITY); n],
             near: [vec![OPEN; n], vec![OPEN; n]],
@@ -129,8 +121,8 @@ impl View {
         };
         let mut stack = Vec::new();
         for row in &layers.ranks {
-            view.scan(layers, at, 0, row.iter(), &mut stack);
-            view.scan(layers, at, 1, row.iter().rev(), &mut stack);
+            view.scan(input, layers, at, 0, row.iter(), &mut stack);
+            view.scan(input, layers, at, 1, row.iter().rev(), &mut stack);
             let mut n = 0;
             for &v in row {
                 let kind = layers.verts[v as usize].kind;
@@ -145,6 +137,7 @@ impl View {
     /// keeps its distance so that edges stay apart.
     fn scan<'a>(
         &mut self,
+        input: &Input,
         layers: &Layers,
         at: &Coords,
         side: usize,
@@ -173,7 +166,7 @@ impl View {
                 wall = wall.max(s * border + CLEAR);
                 stack.clear();
                 stack.push(BORDER);
-                *climb = at.parents[k as usize];
+                *climb = input.clusters[k as usize].parent.map(|p| p as u32);
             }
             last = vert.cluster;
             let mut see =
@@ -196,10 +189,7 @@ impl View {
                 Kind::Label(_) => see(wall.min(x)),
             }
             wall = x + far + CLEAR;
-            while stack
-                .last()
-                .is_some_and(|&w| w != BORDER && self.tall[w as usize] <= self.tall[v])
-            {
+            while stack.last().is_some_and(|&w| w != BORDER && at.tall[w as usize] <= at.tall[v]) {
                 stack.pop();
             }
             self.taller[side][v] = stack.last().copied().unwrap_or(OPEN);
@@ -269,8 +259,8 @@ impl Router<'_> {
         let mut corner = by.map(steps);
         let top = |w: u32, corner: i32| match (w, corner) {
             (OPEN | BORDER, _) => f64::INFINITY,
-            (w, 0) => view.tall[w as usize] + CLEAR,
-            (w, c) => view.tall[w as usize] * (1.0 - 0.2 * f64::from(c)),
+            (w, 0) => self.at.tall[w as usize] + CLEAR,
+            (w, c) => self.at.tall[w as usize] * (1.0 - 0.2 * f64::from(c)),
         };
         let first = self.gates.len();
         let mut below = 0.0;
@@ -345,10 +335,7 @@ impl Router<'_> {
         } else if self.input.splines == Splines::Ortho {
             self.steps(end, e);
         } else {
-            let direct = slope(start, end);
-            let free = [enter, exit].iter().flatten().next().is_none();
-            let straight = free && self.clear((start, direct), (end, direct), 0, CLEAR * 0.75);
-            let knots = if straight { vec![start, end] } else { taut(start, end, &self.gates) };
+            let knots = taut(start, end, &self.gates);
             if self.input.splines == Splines::Polyline {
                 knots[1..].iter().for_each(|&k| self.line(k));
             } else {
@@ -384,7 +371,7 @@ impl Router<'_> {
             lead.extend([(p.0, over), (lane, over), (lane, p.1)]);
         } else {
             let y = p.1 + s * (out - p.1).abs().min(CLEAR * 2.0);
-            lead.extend([((p.0 + lane) / 2.0, p.1), (lane, (p.1 + y) / 2.0), (lane, y)]);
+            corner(&mut lead, (lane, y), false);
         }
         line(&mut lead, (lane, out));
         (lead, (lane, out), Some(0.0))
@@ -427,24 +414,9 @@ impl Router<'_> {
             x = (x.1, x.0);
         }
         if self.input.splines == Splines::Curved {
-            // Quarter ellipses.
-            let k = 0.55;
-            let mut bend = |p: Pt, q: Pt, vertical: bool| {
-                let (dx, dy) = ((q.0 - p.0) * k, (q.1 - p.1) * k);
-                let ends = [(p.0, p.1 + dy), (q.0 - dx, q.1), (p.0 + dx, p.1), (q.0, q.1 - dy)];
-                self.out.extend(if vertical {
-                    [ends[0], ends[1], q]
-                } else {
-                    [ends[2], ends[3], q]
-                });
-            };
-            bend(a, (x.0, y), true);
+            corner(&mut self.out, (x.0, y), true);
             line(&mut self.out, (x.1, y));
-            let mut bend = |p: Pt, q: Pt| {
-                let (dx, dy) = ((q.0 - p.0) * k, (q.1 - p.1) * k);
-                self.out.extend([(p.0 + dx, p.1), (q.0, q.1 - dy), q]);
-            };
-            bend((x.1, y), b);
+            corner(&mut self.out, b, false);
         } else {
             [(a.0, y), (b.0, y), b].iter().for_each(|&p| self.line(p));
         }
@@ -503,15 +475,11 @@ impl Router<'_> {
         let n = knots.len();
         let first = slope(knots[0], knots[1]);
         let last = slope(knots[n - 2], knots[n - 1]);
-        if n == 2 && offset != 0.0 {
-            // A parallel edge without corners: bow it as far as the gates allow.
-            let bow = 4.0 * offset / (knots[1].1 - knots[0].1);
-            for bow in [bow, bow / 2.0, bow / 4.0, bow / 8.0] {
-                let ends = [(knots[0], first + bow), (knots[1], last - bow)];
-                if self.clear(ends[0], ends[1], 0, CLEAR / 2.0) {
-                    return self.cubic(ends[0], ends[1]);
-                }
-            }
+        // A parallel edge without corners bows out.
+        let bow = 4.0 * offset / (knots[1].1 - knots[0].1);
+        let ends = [(knots[0], first + bow), (knots[1], last - bow)];
+        if n == 2 && offset != 0.0 && self.clear(ends[0], ends[1], 0) {
+            return self.cubic(ends[0], ends[1]);
         }
         let mut dirs = vec![enter.unwrap_or(first)];
         dirs.extend(knots.windows(3).map(|k| {
@@ -523,25 +491,15 @@ impl Router<'_> {
         dirs.push(exit.unwrap_or(last));
         let ends: Vec<(Pt, f64)> = knots.iter().copied().zip(dirs).collect();
         let mut gate = 0;
-        let mut i = 0;
-        while i + 1 < n {
-            // Skip as many knots as one cubic can; doubling the reach keeps this linear.
-            let mut j = i;
-            let mut step = 1;
-            while j + 1 < n && self.clear(ends[i], ends[(i + step).min(n - 1)], gate, CLEAR / 2.0) {
-                j = (i + step).min(n - 1);
-                step *= 2;
-            }
-            if j > i {
-                self.cubic(ends[i], ends[j]);
+        for pair in ends.windows(2) {
+            if self.clear(pair[0], pair[1], gate) {
+                self.cubic(pair[0], pair[1]);
             } else {
-                j = i + 1;
-                self.tight(ends[i], ends[j], gate);
+                self.tight(pair[0], pair[1], gate);
             }
-            while self.gates.get(gate).is_some_and(|g| g.bottom <= ends[j].0.1) {
+            while self.gates.get(gate).is_some_and(|g| g.bottom <= pair[1].0.1) {
                 gate += 1;
             }
-            i = j;
         }
     }
 
@@ -550,8 +508,8 @@ impl Router<'_> {
         let s = slope(a.0, b.0);
         let part = |t: f64| ((a.0.0 + (b.0.0 - a.0.0) * t, a.0.1 + (b.0.1 - a.0.1) * t), s);
         let sizes = || [0.5, 0.25, 0.125, 0.0625].into_iter();
-        let head = sizes().find(|&t| self.clear(a, part(t), gate, CLEAR / 2.0));
-        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, gate, CLEAR / 2.0));
+        let head = sizes().find(|&t| self.clear(a, part(t), gate));
+        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, gate));
         if let Some(t) = head {
             self.cubic(a, part(t));
         }
@@ -565,7 +523,7 @@ impl Router<'_> {
 
     /// Whether the cubic x(y) with these end points and slopes stays inside the gates from
     /// number `gate` on.
-    fn clear(&self, (a, da): (Pt, f64), (b, db): (Pt, f64), gate: usize, slack: f64) -> bool {
+    fn clear(&self, (a, da): (Pt, f64), (b, db): (Pt, f64), gate: usize) -> bool {
         let h = b.1 - a.1;
         // Coefficients of x(t), with t from 0 to 1.
         let (c1, w) = (da * h, b.0 - a.0);
@@ -579,7 +537,7 @@ impl Router<'_> {
             let to = ((g.bottom - a.1) / h).min(1.0);
             let inside = |t: f64| {
                 let x = x(t);
-                x > g.left - slack && x < g.right + slack
+                x > g.left - CLEAR / 2.0 && x < g.right + CLEAR / 2.0
             };
             inside(from) && inside(to) && turns.iter().all(|&t| !(t > from && t < to) || inside(t))
         })
@@ -596,6 +554,16 @@ fn line(out: &mut Vec<Pt>, to: Pt) {
     let from = *out.last().unwrap();
     let part = |t: f64| (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
     out.extend([part(1.0 / 3.0), part(2.0 / 3.0), to]);
+}
+
+/// Extends a curve by a quarter ellipse that sets off vertically or horizontally.
+fn corner(out: &mut Vec<Pt>, to: Pt, vertical: bool) {
+    let from = *out.last().unwrap();
+    let (dx, dy) = ((to.0 - from.0) * 0.55, (to.1 - from.1) * 0.55);
+    out.extend(match vertical {
+        true => [(from.0, from.1 + dy), (to.0 - dx, to.1), to],
+        false => [(from.0 + dx, from.1), (to.0, to.1 - dy), to],
+    });
 }
 
 /// dx/dy
