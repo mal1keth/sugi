@@ -26,9 +26,16 @@ const CLUSTER_WEIGHT: i64 = 128;
 /// Least vertical room between layers and between cluster boxes.
 const MIN_GAP: f64 = 8.0;
 
+/// Largest problem that is solved exactly; beyond it rows are swept into place.
+const LIMIT: usize = 100_000;
+
 pub fn place(input: &Input, layers: &Layers) -> Coords {
+    place_up_to(LIMIT, input, layers)
+}
+
+fn place_up_to(limit: usize, input: &Input, layers: &Layers) -> Coords {
     let (y, bands, cluster_y) = heights(input, layers);
-    let (x, cluster_x) = columns(input, layers);
+    let (x, cluster_x) = columns(limit, input, layers);
     let mut left = 0f64;
     let mut right = 0f64;
     let mut bottom = bands.last().map_or(0.0, |b| b.1);
@@ -133,10 +140,8 @@ fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>, Vec<Span>) {
     (y, bands, boxes)
 }
 
-/// Sweeps over all rows for a first guess.
+/// Sweeps over all rows.
 const ROUNDS: i64 = 16;
-/// Largest problem that is solved exactly.
-const LIMIT: usize = 100_000;
 /// Beyond any drawing.
 const FAR: i64 = 1 << 40;
 
@@ -144,7 +149,7 @@ const FAR: i64 = 1 << 40;
 ///
 /// Variables are numbered row by row, left to right, so that terms join nearby numbers; then come
 /// each cluster's left and right border.
-fn columns(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
+fn columns(limit: usize, input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
     let verts = layers.verts.len();
     let mut var = vec![0u32; verts];
     let mut first = vec![0];
@@ -166,15 +171,14 @@ fn columns(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
     }
     let mut sweeper = Sweeper::new(n, &arcs, first);
     let mut x = vec![0; n];
-    sweeper.guess(&mut x[..verts]);
-    if let Some(order) = order {
-        order.repair(&mut x, verts);
-        sweeper.fit(&mut x, false);
-    }
-    if n <= LIMIT {
+    if n <= limit {
         exact(&arcs, &mut x);
-    } else if n > verts {
-        sweeper.relax(&mut x);
+    } else {
+        sweeper.guess(&mut x[..verts]);
+        if let Some(order) = order {
+            order.repair(&mut x, verts);
+            sweeper.relax(&mut x);
+        }
     }
     sweeper.balance(&mut x);
     x.iter_mut().zip(&base).for_each(|(x, base)| *x += base);
@@ -202,7 +206,7 @@ fn exact(arcs: &[Arc], x: &mut [i64]) {
             kept.push(Arc { u, len, ..*a });
         }
     }
-    let best = solve(x.len(), &kept, Some(x));
+    let best = solve(x.len(), &kept, None);
     for v in (0..x.len()).filter(|&v| linked[v]) {
         x[v] = best[v];
     }
@@ -429,6 +433,7 @@ impl Sweeper {
     /// that gain nothing stay.
     fn relax(&mut self, x: &mut [i64]) {
         let rows = self.first.len() - 1;
+        self.fit(x, false);
         for _ in 0..ROUNDS / 2 {
             self.fit(x, true);
             for r in (0..rows).chain((0..rows).rev()) {
@@ -648,6 +653,7 @@ pub mod tests {
     };
 
     /// A random graph with clusters, labels, ports, flat edges, loops and parallel edges, laid out.
+    /// Every third by sweeps.
     pub fn random(seed: u64) -> (Input, Layers, Coords) {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut below = |n: usize| {
@@ -696,7 +702,7 @@ pub mod tests {
         let low = rank.iter().min().copied().unwrap();
         let mut layers = build(&input, &rank.iter().map(|r| r - low).collect::<Vec<_>>());
         order(&input, &mut layers);
-        let at = place(&input, &layers);
+        let at = place_up_to(if seed % 3 == 0 { 0 } else { LIMIT }, &input, &layers);
         (input, layers, at)
     }
 

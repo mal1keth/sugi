@@ -283,8 +283,10 @@ impl Router<'_> {
         if self.input.splines == Splines::Line || (between <= 1 && label.is_none() && !under) {
             let bow = fan(self.input, n) * (i as f64 - (n - 1) as f64 / 2.0) * 4.0 / 3.0;
             let reach = (b.0 - a.0) / 3.0;
+            // Stay clear of the layers above and below.
+            let out = reach.abs().min(self.input.ranksep / 2.0);
             let pull = |p: Pt, port: &Port, dx: f64| match port.side {
-                Some(d) => (p.0 + d.0 * reach.abs(), p.1 + d.1 * reach.abs()),
+                Some(d) => (p.0 + d.0 * out, p.1 + d.1 * out),
                 None => (p.0 + dx, p.1 + bow),
             };
             let c = pull(a, &edge.tail_port, reach);
