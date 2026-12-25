@@ -7,11 +7,19 @@
 //! 1. A depth-first search lays out a spanning tree almost without crossings (`unfold`).
 //! 2. Barycenter sweeps settle the big picture, first one-sided, then with neighbours above and
 //!    below counting more and more evenly, which does far better on dense graphs.
-//! 3. `sift` moves single items to where they cross least.
+//! 3. Local search moves single items (`sift`), then long edges and hanging parts as a whole
+//!    (`relocate`), to where they cross least.
 use crate::types::{Input, Layers, Link};
-use std::{cmp::Ordering, collections::HashSet, mem::replace, ops::Range};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::HashSet,
+    mem::replace,
+    ops::Range,
+};
 
 const NONE: u32 = u32::MAX;
+/// Cost of an impossible place.
+const FAR: i64 = 1 << 40;
 /// Cost of each item that a flat edge passes; running right to left costs 1.
 const PASS: i64 = 2;
 const UP: usize = 0;
@@ -360,8 +368,8 @@ impl Search {
         (s, old)
     }
 
-    /// Orders one component: takes the best of a few starts, then sees whether two-sided sweeps
-    /// improve on it. They do unless the graph is nearly planar.
+    /// Orders one component: takes the best of a few starts, sees whether two-sided sweeps improve
+    /// on it, as they do unless the graph is nearly planar, and polishes the result.
     fn solve(&mut self, c: usize) {
         let (verts, size) = (self.verts(c), self.comps[c].size);
         // In steps, not seconds, so that results do not depend on the machine.
@@ -394,12 +402,42 @@ impl Search {
         self.settle(c, limit);
         best = best.min(self.save(c));
         self.restore(c, &best.1);
+
+        // Then larger and larger pieces, until that gains little.
+        let (mut total, mut chains, mut branches) = (best.0, vec![], vec![]);
+        for round in 0.. {
+            if total == 0 || self.work + 20 * size > limit {
+                break;
+            }
+            if round == 0 {
+                chains = self.chains(verts.clone());
+            }
+            // First nearby, then further and further away.
+            let mut gain = self.relocate_all(&chains, Some(16 << (2 * round.min(5))), limit);
+            gain += self.settle(c, limit);
+            if gain <= total / 32 {
+                if branches.is_empty() {
+                    branches = self.branches(verts.clone());
+                }
+                gain += self.relocate_all(&branches, None, limit);
+                gain += self.settle(c, limit);
+            }
+            total -= gain;
+            if gain <= total / 128 {
+                break;
+            }
+        }
     }
 
-    /// Sifts until nothing moves.
-    fn settle(&mut self, c: usize, limit: u64) {
-        while self.comps[c].rows.clone().map(|r| self.sift(r)).sum::<u64>() > 0 && self.work < limit
-        {
+    /// Sifts until nothing moves. Returns the crossings saved.
+    fn settle(&mut self, c: usize, limit: u64) -> u64 {
+        let mut saved = 0;
+        loop {
+            let gain: u64 = self.comps[c].rows.clone().map(|r| self.sift(r)).sum();
+            saved += gain;
+            if gain == 0 || self.work > limit {
+                return saved;
+            }
         }
     }
 
@@ -408,17 +446,17 @@ impl Search {
         rows[0].verts.start..rows[rows.len() - 1].verts.end
     }
 
-    /// Range of a component in `kids`.
-    fn kids(&self, c: usize) -> Range<usize> {
-        let rows = &self.rows[self.comps[c].rows.clone()];
+    /// Range of some rows in `kids`.
+    fn kids(&self, rows: Range<usize>) -> Range<usize> {
+        let rows = &self.rows[rows];
         let (first, last) = (rows[0].groups.start, rows[rows.len() - 1].groups.end - 1);
         self.groups[first].kids.start..self.groups[last].kids.end
     }
 
-    /// Crossings of a component, and what its flat edges cost.
-    fn cost(&self, c: usize) -> u64 {
+    /// Crossings below some rows, and what their flat edges cost.
+    fn cost(&self, rows: Range<usize>) -> u64 {
         let mut cost = 0;
-        for row in &self.rows[self.comps[c].rows.clone()] {
+        for row in &self.rows[rows] {
             cost += self.g.crossings_below(&self.order[row.verts.clone()], &self.x);
             for group in self.groups[row.groups.clone()].iter().filter(|g| g.has_flats) {
                 let kids = &self.kids[group.kids.clone()];
@@ -436,11 +474,12 @@ impl Search {
     /// The cost of a component, and what it takes to restore this order.
     fn save(&mut self, c: usize) -> (u64, Vec<u32>) {
         self.work += 2 * self.comps[c].size;
-        (self.cost(c), self.kids[self.kids(c)].to_vec())
+        let rows = self.comps[c].rows.clone();
+        (self.cost(rows.clone()), self.kids[self.kids(rows)].to_vec())
     }
 
     fn restore(&mut self, c: usize, saved: &[u32]) {
-        let kids = self.kids(c);
+        let kids = self.kids(self.comps[c].rows.clone());
         self.kids[kids].copy_from_slice(saved);
         self.comps[c].rows.clone().for_each(|r| self.flatten(r));
         self.verts(c).for_each(|v| self.mark(v as u32));
@@ -763,6 +802,372 @@ impl Search {
             steps.push((same[0].0 + 1, balance));
         }
     }
+
+    /// At most one edge on either side, and no flat ones.
+    fn thin(&self, v: u32) -> bool {
+        let flat = self.flats.iter().any(|f| firsts(f, v).next().is_some());
+        !flat && [UP, DOWN].iter().all(|&side| self.g.ends(side, v).len() < 2)
+    }
+
+    /// Longest paths of thin vertices; mostly the bends of one edge.
+    fn chains(&self, verts: Range<usize>) -> Vec<Vec<u32>> {
+        let next = |side: usize, v: u32| {
+            self.g.ends(side, v).first().map(|e| e.to).filter(|&w| self.thin(w))
+        };
+        let tops = (verts.start as u32..verts.end as u32)
+            .filter(|&v| self.thin(v) && next(UP, v).is_none());
+        tops.map(|v| std::iter::successors(Some(v), |&v| next(DOWN, v)).collect()).collect()
+    }
+
+    /// Parts of a component that hang from the rest by a single vertex; not chains. By Tarjan's
+    /// low points.
+    fn branches(&self, verts: Range<usize>) -> Vec<Vec<u32>> {
+        let start =
+            verts.clone().max_by_key(|&v| (self.g.near(v as u32).count(), Reverse(v))).unwrap();
+        // Visiting number, from 1, and the least number that the part below a vertex touches.
+        let (mut num, mut low) = (vec![0; verts.len()], vec![0; verts.len()]);
+        (num[start - verts.start], low[start - verts.start]) = (1, 1);
+        let mut visited = vec![start as u32];
+        let mut stack = vec![(start as u32, 0)];
+        let (mut out, mut size) = (vec![], 0);
+        while let Some((v, next)) = stack.last_mut() {
+            let at = *v as usize - verts.start;
+            if let Some(w) = self.g.near(*v).nth(*next) {
+                *next += 1;
+                let to = w as usize - verts.start;
+                if num[to] == 0 {
+                    visited.push(w);
+                    (num[to], low[to]) = (visited.len(), visited.len());
+                    stack.push((w, 0));
+                } else {
+                    low[at] = low[at].min(num[to]);
+                }
+                continue;
+            }
+            stack.pop();
+            let Some(&(up, _)) = stack.last() else { break };
+            let to = up as usize - verts.start;
+            let part = &visited[num[at] - 1..];
+            if low[at] < num[to] {
+                low[to] = low[to].min(low[at]);
+            } else if 2 * part.len() < verts.len() && size < 50 * verts.len() && !self.thin(up) {
+                size += part.len();
+                if !part.iter().all(|&v| self.thin(v)) {
+                    out.push(part.to_vec());
+                    out.last_mut().unwrap().sort_unstable();
+                }
+            }
+        }
+        out
+    }
+
+    fn relocate_all(&mut self, pieces: &[Vec<u32>], reach: Option<u32>, limit: u64) -> u64 {
+        let mut gain = 0;
+        for piece in pieces {
+            if self.work < limit {
+                gain += self.relocate(piece, reach);
+            }
+        }
+        gain
+    }
+
+    /// Moves a piece, as one block per row, to where it crosses least, by dynamic programming over
+    /// its rows. `reach` limits how far a chain goes from where it is; without it, the piece is a
+    /// branch, which may have to be pulled together first. Returns the crossings saved.
+    fn relocate(&mut self, piece: &[u32], reach: Option<u32>) -> u64 {
+        let row_of = |v: u32| self.rows.partition_point(|r| r.verts.end <= v as usize);
+        let rows = row_of(piece[0])..row_of(piece[piece.len() - 1]) + 1;
+        let cluster = |v: u32| self.groups[self.parent[v as usize] as usize].cluster;
+        if piece.iter().any(|&v| cluster(v) != cluster(piece[0])) {
+            return 0;
+        }
+        let mut rest = piece;
+        let blocks: Vec<&[u32]> = self.rows[rows.clone()]
+            .iter()
+            .map(|r| {
+                let (block, others) =
+                    rest.split_at(rest.partition_point(|&v| (v as usize) < r.verts.end));
+                rest = others;
+                block
+            })
+            .collect();
+        let near = rows.start.saturating_sub(1)..rows.end;
+        let range = self.kids(rows.clone());
+        let mut kids = if reach.is_none() { self.kids[range.clone()].to_vec() } else { vec![] };
+        let mut path: Vec<Stop> = vec![];
+        for (row, block) in rows.clone().zip(&blocks) {
+            let at = block.iter().map(|&v| self.at(v)).min().unwrap();
+            if reach.is_none() {
+                self.put(row, block, at);
+            }
+            let (width, reach) = (block.len() as u32, reach.unwrap_or(1 << 24));
+            let (lo, hi) = (
+                at.saturating_sub(reach),
+                (at + reach).min(self.rows[row].verts.len() as u32 - width),
+            );
+            path.push(Stop { row, at, width, lo, len: (hi - lo) as usize + 1 });
+        }
+
+        let (mut costs, mut links) = (vec![], vec![]);
+        for (i, (stop, block)) in path.iter().zip(&blocks).enumerate() {
+            let mut cost = self.forbid(stop, block);
+            for (side, next) in [(UP, i.checked_sub(1)), (DOWN, Some(i + 1))] {
+                let next = next.and_then(|i| path.get(i));
+                // Ends of links that leave the piece, and the number of those that do not.
+                let (mut fixed, mut own) = (vec![], 0);
+                for e in block.iter().flat_map(|&v| self.g.ends(side, v)) {
+                    if next.is_some_and(|n| n.has(self.x[e.to as usize])) {
+                        own += i64::from(e.count);
+                    } else {
+                        fixed.push((self.x[e.to as usize] + e.port, i64::from(e.count)));
+                    }
+                }
+                fixed.sort_unstable();
+                for same in fixed.chunk_by(|a, b| a.0 == b.0) {
+                    let count: i64 = same.iter().map(|f| f.1).sum();
+                    let mut steps = vec![0; stop.len + 1];
+                    for (place, v) in self.others(stop) {
+                        for e in self.g.ends(side, v) {
+                            let (x, count) =
+                                (self.x[e.to as usize] + e.port, count * i64::from(e.count));
+                            steps[0] += if x < same[0].0 { count } else { 0 };
+                            steps[place + 1] += count * i64::from(x.cmp(&same[0].0) as i8);
+                        }
+                    }
+                    self.work += stop.len as u64;
+                    add_steps(&mut cost, &steps);
+                }
+                if let Some(above) = next.filter(|_| side == UP) {
+                    let crossable = self.crossable(above, stop, own);
+                    self.work += 8 * crossable.len() as u64 + 200;
+                    links.push(crossable);
+                }
+            }
+            costs.push(cost);
+        }
+
+        let at: Vec<usize> = path.iter().map(|s| (s.at - s.lo) as usize).collect();
+        let mut old: i64 = costs.iter().zip(&at).map(|(cost, &at)| cost[at]).sum();
+        for (links, at) in links.iter().zip(at.windows(2)) {
+            let crossed = links.iter().filter(|l| (at[0] >= l.0) != (at[1] >= l.1));
+            old += crossed.map(|l| l.2).sum::<i64>();
+        }
+        let mut gain = 0;
+        if let Some((new, to)) = cheapest_path(costs, &links, &at, old) {
+            gain = (old - new) as u64;
+            for ((stop, block), (to, at)) in path.iter().zip(&blocks).zip(to.into_iter().zip(at)) {
+                if to != at {
+                    self.put(stop.row, block, stop.lo + to as u32);
+                }
+            }
+        }
+        if reach.is_none() {
+            // The estimate left out crossings inside the piece.
+            if self.kids[range.clone()] == kids[..] {
+                return 0;
+            }
+            let work: usize = self.rows[near.clone()].iter().map(|r| r.verts.len()).sum();
+            self.work += 16 * work as u64;
+            let after = self.cost(near.clone());
+            self.kids[range.clone()].swap_with_slice(&mut kids);
+            rows.clone().for_each(|r| self.flatten(r));
+            gain = self.cost(near).saturating_sub(after);
+            if gain > 0 {
+                self.kids[range].copy_from_slice(&kids);
+                rows.for_each(|r| self.flatten(r));
+            }
+        }
+        if gain > 0 {
+            let around: Vec<u32> = piece.iter().flat_map(|&v| self.g.near(v)).collect();
+            piece.iter().copied().chain(around).for_each(|v| self.mark(v));
+        }
+        gain
+    }
+
+    /// Moves vertices of one group next to each other, with `left` others of the row before them.
+    fn put(&mut self, row: usize, block: &[u32], left: u32) {
+        let g = self.parent[block[0] as usize] as usize;
+        let range = self.groups[g].kids.clone();
+        let mut at = self.x[self.groups[g].lead as usize] >> 8;
+        let (block, others): (Vec<u32>, Vec<u32>) =
+            self.kids[range.clone()].iter().partition(|k| block.binary_search(k).is_ok());
+        let split = others.iter().position(|&k| {
+            at += self.span(k).1;
+            at > left
+        });
+        let (first, last) = others.split_at(split.unwrap_or(others.len()));
+        self.kids[range].copy_from_slice(&[first, &block, last].concat());
+        self.flatten(row);
+    }
+
+    /// Links that the `own` edges of a piece between two stops may cross. By `t`, except for those
+    /// that pass the lower window by.
+    fn crossable(&self, a: &Stop, b: &Stop, own: i64) -> Vec<Crossable> {
+        let mut links = vec![];
+        for (t, v) in self.others(b) {
+            for e in self.g.ends(UP, v).iter().filter(|e| !a.has(self.x[e.to as usize])) {
+                links.push((a.after(self.x[e.to as usize]), t + 1, own * i64::from(e.count)));
+            }
+        }
+        for (s, v) in self.others(a) {
+            for e in self.g.ends(DOWN, v).iter().filter(|e| !b.has(self.x[e.to as usize])) {
+                let t = b.after(self.x[e.to as usize]);
+                if t == 0 || t == b.len {
+                    links.push((s + 1, t, own * i64::from(e.count)));
+                }
+            }
+        }
+        links
+    }
+
+    /// The other vertices inside a window, each with the place on its left.
+    fn others(&self, s: &Stop) -> impl Iterator<Item = (usize, u32)> {
+        let first = self.rows[s.row].verts.start + s.lo as usize;
+        let (from, to) = ((s.at - s.lo) as usize, (s.at + s.width - s.lo) as usize);
+        let window = &self.order[first..first + s.len - 1 + s.width as usize];
+        window[..from].iter().chain(&window[to..]).copied().enumerate()
+    }
+
+    /// What each place in a window costs by itself: a lot outside the cluster or inside others, a
+    /// little inside flat edges.
+    fn forbid(&self, stop: &Stop, block: &[u32]) -> Vec<i64> {
+        let group = &self.groups[self.parent[block[0] as usize] as usize];
+        if self.rows[stop.row].groups.len() == 1 && !group.has_flats {
+            return vec![0; stop.len];
+        }
+        let mut cost = vec![FAR; stop.len];
+        cost[(stop.at - stop.lo) as usize] = 0;
+        let kids = self.kids[group.kids.clone()].iter().filter(|k| !block.contains(k));
+        for &k in kids.clone() {
+            // The places on both sides.
+            let left = self.at(k) - if self.at(k) > stop.at { stop.width } else { 0 };
+            for place in [left, left + self.span(k).1] {
+                if let Some(c) = place.checked_sub(stop.lo).and_then(|p| cost.get_mut(p as usize)) {
+                    *c = 0;
+                }
+            }
+        }
+        for (&a, b) in kids.flat_map(|a| firsts(&self.flats[0], *a).map(move |b| (a, b))) {
+            if !block.contains(&b) {
+                let (a, b) = if self.at(a) < self.at(b) { (a, b) } else { (b, a) };
+                let from = stop.after((self.at(a) + self.span(a).1 - 1) << 8);
+                let to = stop.after(self.at(b) << 8);
+                cost[from.min(to)..to].iter_mut().for_each(|c| *c += PASS * block.len() as i64);
+            }
+        }
+        cost
+    }
+}
+
+/// A link as `(s, t, count)`: going from place `i` to place `j` crosses `count` edges if only one of
+/// `i >= s` and `j >= t` holds.
+type Crossable = (usize, usize, i64);
+
+/// One row of a piece that moves, and the window of places it may move to: place `i` has `lo + i`
+/// other vertices of the row to its left.
+struct Stop {
+    row: usize,
+    at: u32,
+    width: u32,
+    lo: u32,
+    len: usize,
+}
+
+impl Stop {
+    /// Whether the piece is at position `x`.
+    fn has(&self, x: u32) -> bool {
+        (self.at..self.at + self.width).contains(&(x >> 8))
+    }
+
+    /// The first place right of another vertex, `len` if beyond the window.
+    fn after(&self, x: u32) -> usize {
+        let x = (x >> 8) + 1;
+        let left = if x > self.at { x - self.width } else { x };
+        (left.max(self.lo) - self.lo).min(self.len as u32) as usize
+    }
+}
+
+/// Adds the running sum of `steps`.
+fn add_steps(cost: &mut [i64], steps: &[i64]) {
+    let mut sum = 0;
+    for (c, step) in cost.iter_mut().zip(steps) {
+        sum += step;
+        *c += sum;
+    }
+}
+
+/// Fewest crossings to reach each of `len` places from the row above, whose places cost `above`.
+fn cheapest(above: &[i64], links: &[Crossable], len: usize) -> Vec<i64> {
+    // A tree over the steps between neighbouring costs: sum, and least sum of a prefix.
+    let size = above.len().next_power_of_two();
+    let mut tree = vec![(0, 0); 2 * size];
+    tree[size].0 = above[0];
+    above.windows(2).enumerate().for_each(|(i, w)| tree[size + i + 1].0 = w[1] - w[0]);
+    for &(s, t, count) in links {
+        tree[size].0 += if t == 0 { count } else { 0 };
+        if s < above.len() {
+            tree[size + s].0 += if t == 0 { -count } else { count };
+        }
+    }
+    tree[size..].iter_mut().for_each(|t| t.1 = t.0);
+    let join = |tree: &[(i64, i64)], i: usize| {
+        let (a, b) = (tree[2 * i], tree[2 * i + 1]);
+        (a.0 + b.0, a.1.min(a.0 + b.1))
+    };
+    (1..size).rev().for_each(|i| tree[i] = join(&tree, i));
+    let mut links = links.iter().peekable();
+    let mut offset = 0;
+    let mut out = Vec::with_capacity(len);
+    for place in 0..len {
+        // Links whose lower end is now on the left.
+        while let Some(&(s, _, count)) = links.next_if(|l| place > 0 && l.1 == place) {
+            offset += count;
+            if s < above.len() {
+                let mut i = size + s;
+                tree[i].0 -= 2 * count;
+                tree[i].1 = tree[i].0;
+                while i > 1 {
+                    i /= 2;
+                    tree[i] = join(&tree, i);
+                }
+            }
+        }
+        out.push(offset + tree[1].1);
+    }
+    out
+}
+
+/// Cheapest way down a list of stops. `costs[i][k]` is what place `k` of stop `i` costs by itself,
+/// `links[i]` is what may be crossed on the way to stop `i + 1`. Ties go to the places nearest to
+/// `at`. Returns the cost and the places, if the cost is below `old`.
+fn cheapest_path(
+    mut costs: Vec<Vec<i64>>,
+    links: &[Vec<Crossable>],
+    at: &[usize],
+    old: i64,
+) -> Option<(i64, Vec<usize>)> {
+    for i in 1..costs.len() {
+        let above = cheapest(&costs[i - 1], &links[i - 1], costs[i].len());
+        costs[i].iter_mut().zip(above).for_each(|(c, a)| *c += a);
+    }
+    let best = *costs[costs.len() - 1].iter().min()?;
+    if best >= old {
+        return None;
+    }
+    let mut to = vec![0; costs.len()];
+    for (i, mut cost) in costs.into_iter().enumerate().rev() {
+        if let Some(links) = links.get(i) {
+            let mut steps = vec![0; cost.len() + 1];
+            for &(s, t, count) in links {
+                let sign = if to[i + 1] >= t { -1 } else { 1 };
+                steps[0] += if sign < 0 { count } else { 0 };
+                steps[s] += sign * count;
+            }
+            add_steps(&mut cost, &steps);
+        }
+        to[i] = (0..cost.len()).min_by_key(|&k| (cost[k], k.abs_diff(at[i])))?;
+    }
+    Some((best, to))
 }
 
 /// A vertex in a search tree.
@@ -976,10 +1381,20 @@ mod tests {
             for c in 0..s.comps.len() {
                 s.visit(c, s.verts(c).start as u32);
                 s.dirty.fill(true);
-                let mut total = s.cost(c);
-                for row in s.comps[c].rows.clone().chain(s.comps[c].rows.clone()) {
-                    total -= s.sift(row);
-                    assert_eq!(total, s.cost(c), "seed {seed}");
+                let (rows, verts) = (s.comps[c].rows.clone(), s.verts(c));
+                let mut total = s.cost(rows.clone());
+                for reach in [Some(2), Some(50), None] {
+                    let chains = reach.is_some();
+                    let pieces =
+                        if chains { s.chains(verts.clone()) } else { s.branches(verts.clone()) };
+                    for piece in pieces {
+                        total -= s.relocate(&piece, reach);
+                        assert_eq!(total, s.cost(rows.clone()), "relocate {reach:?}, seed {seed}");
+                    }
+                    for row in rows.clone() {
+                        total -= s.sift(row);
+                        assert_eq!(total, s.cost(rows.clone()), "sift, seed {seed}");
+                    }
                 }
             }
         }
