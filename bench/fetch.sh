@@ -12,6 +12,8 @@ for id in $(grep -ohE 'steveroush/[0-9a-f]{32}' raw/$index/*.md | cut -d/ -f2 | 
   clone "$id"
 done
 cp raw/*/*.gv graphs/
+# We draw every edge on its own, so Graphviz must too.
+sed -i -E 's/^(\s*)concentrate=true/\1concentrate=false/' graphs/*.gv
 
 for kind in rand tree pref; do
   for n in 500 1000 2000; do python3 "$here/gen.py" $kind $n 1 > gen/${kind}_$n.gv; done

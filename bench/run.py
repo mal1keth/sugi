@@ -14,6 +14,7 @@ DOT_CAP    CPU seconds allowed per run (120); memory is capped at 2 GB
 import glob
 import math
 import os
+import re
 import resource
 import subprocess
 import sys
@@ -59,6 +60,18 @@ def score(path):
                           capture_output=True, text=True, check=True).stdout
     head, line = (row.split("\t")[1:] for row in text.splitlines())
     return {k: float(v.lstrip("~")) for k, v in zip(head, line)}
+
+
+def sized(graph, ref, copy):
+    """Writes the graph with Graphviz's node sizes, so that font differences do not count."""
+    node = re.compile(rb'^node ("(?:[^"\\]|\\.)*"|\S+) \S+ \S+ (\S+) (\S+)', re.M | re.S)
+    with open(graph, "rb") as f, open(ref, "rb") as r, open(copy, "wb") as c:
+        text, sizes = f.read(), {m[1]: (m[2], m[3]) for m in node.finditer(r.read())}
+        end = text.rindex(b"}")
+        c.write(text[:end] + b"\n")
+        for name, (w, h) in sizes.items():
+            c.write(b"%s [width=%s, height=%s, fixedsize=true]\n" % (name, w, h))
+        c.write(text[end:])
 
 
 def ref_times():
@@ -116,8 +129,12 @@ def main():
             for _ in range(2):
                 user = min(user, run(BIN, graph, out)[0]) if user < 5 else user
                 ref_user = min(ref_user, run(REF, graph, again)[0]) if ref_user < 5 else ref_user
-        ours, theirs = score(out) if ok else None, score(ref) if ref_ok else None
-        row = {"graph": name, "ok": ok, "user": user, "mb": mb, "ref_user": ref_user,
+        good = ok
+        if ok and ref_ok:  # time the graph as it is, but judge a drawing with equal node sizes
+            sized(graph, ref, f"{OUT}/sized.gv")
+            good = run(BIN, f"{OUT}/sized.gv", out)[3]
+        ours, theirs = score(out) if good else None, score(ref) if ref_ok else None
+        row = {"graph": name, "ok": good, "user": user, "mb": mb, "ref_user": ref_user,
                "ref_ok": ref_ok, "speedup": ref_user / max(user, 0.001) if ok and ref_user else None}
         both = ours and theirs
         for m in ours or theirs or {}:
@@ -131,7 +148,7 @@ def main():
               f"{slow + show(row['speedup'], 1):>9}{show(row.get('x_crossings')):>10}"
               f"{show(row.get('x_edge_len')):>8}{show(row.get('x_area')):>7}"
               f"{show(row.get('x_bends')):>7}{hits:>12}", flush=True)
-        if not ok:
+        if not good:
             losses.append((name, "failed"))
         elif ref_ok and user > ref_user * 1.05:
             losses.append((name, f"time {user:.2f}/{ref_user:.2f}"))

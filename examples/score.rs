@@ -110,16 +110,13 @@ fn gap(p: Pt, (lo, hi): Seg) -> f64 {
     out(p.0, lo.0, hi.0).hypot(out(p.1, lo.1, hi.1))
 }
 
-/// Points on a chain of cubic Beziers. With `concentrate=true` Graphviz lists several chains back
-/// to back, each starting 2pt after the last; the point count tells how many to look for.
+/// Points on a chain of cubic Beziers.
 fn flatten(p: &[Pt]) -> Vec<Pt> {
-    let mut chains = (p.len() + 2) % 3;
     let mut out: Vec<Pt> = p.first().copied().into_iter().collect();
-    let mut i = 0;
-    while i + 3 < p.len() {
-        let [a, b, c, d] = [p[i], p[i + 1], p[i + 2], p[i + 3]];
+    for piece in p.windows(4).step_by(3) {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| piece[i]);
         let bow = |a: Pt, b: Pt, c: Pt| (a.0 - 2.0 * b.0 + c.0).hypot(a.1 - 2.0 * b.1 + c.1);
-        let n = (0.75 * bow(a, b, c).max(bow(b, c, d)) / FLAT).sqrt().ceil().max(1.0);
+        let n = (0.75 * bow(a, b, c).max(bow(b, c, d)) / FLAT).sqrt().ceil().clamp(1.0, 1e3);
         for k in 1..=n as usize {
             let t = k as f64 / n;
             let s = 1.0 - t;
@@ -127,14 +124,7 @@ fn flatten(p: &[Pt]) -> Vec<Pt> {
             let at = |a, b, c, d| w[0] * a + w[1] * b + w[2] * c + w[3] * d;
             out.push((at(a.0, b.0, c.0, d.0), at(a.1, b.1, c.1, d.1)));
         }
-        i += 3;
-        if chains > 0 && i + 4 < p.len() && dist(p[i], p[i + 1]) < 0.03 {
-            chains -= 1;
-            i += 1;
-            out.push(p[i]);
-        }
     }
-    out.extend(p.iter().skip(i + 1));
     straighten(&out)
 }
 
@@ -512,8 +502,8 @@ stop
         let arc = flatten(&[(0.0, 1.0), (k, 1.0), (1.0, k), (1.0, 0.0)]);
         let length: f64 = arc.windows(2).map(|w| dist(w[0], w[1])).sum();
         assert!((length - std::f64::consts::FRAC_PI_2).abs() < 0.01);
-        // Two chains back to back, as `concentrate=true` prints them.
-        let y = [9.0, 8.0, 6.0, 5.0, 4.98, 4.0, 3.0, 1.0];
+        // Straight chains collapse to one segment.
+        let y = [9.0, 8.0, 6.0, 5.0, 4.0, 3.0, 1.0];
         assert_eq!(flatten(&y.map(|y| (0.0, y))), [(0.0, 9.0), (0.0, 1.0)]);
     }
 
