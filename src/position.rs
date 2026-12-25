@@ -136,7 +136,7 @@ fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>, Vec<Span>) {
 /// Sweeps over all rows for a first guess.
 const ROUNDS: usize = 16;
 /// Largest problem that is solved exactly.
-const EXACT: usize = 100_000;
+const LIMIT: usize = 100_000;
 /// Beyond any drawing.
 const FAR: i64 = 1 << 40;
 
@@ -168,14 +168,46 @@ fn columns(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
     sweeper.guess(&mut x[..verts]);
     order.repair(&mut x, verts);
     sweeper.fit(&mut x, false);
-    if n <= EXACT {
-        x = solve(n, &arcs, Some(&x));
+    if n <= LIMIT {
+        exact(&arcs, &mut x);
     } else if n > verts {
         sweeper.relax(&mut x);
     }
     sweeper.balance(&mut x);
     let borders = x[verts..].as_chunks().0.iter().map(|&[l, r]| (l as f64, r as f64)).collect();
     (var.iter().map(|&v| x[v as usize] as f64).collect(), borders)
+}
+
+/// Moves `x` to an optimum. Vertices without links cannot change it, but long rows of them slow
+/// the solver down: the arcs before and after are joined, and they are put back afterwards.
+fn exact(arcs: &[Arc], x: &mut [i64]) {
+    let free = |a: &Arc| a.over == 0 && a.under >= HARD;
+    // The nearest linked variable on the left and the distance from it, if there is one.
+    let mut from = vec![None; x.len()];
+    for a in arcs.iter().filter(|a| !free(a)) {
+        from[a.u as usize] = Some((a.u, 0));
+        from[a.v as usize] = Some((a.v, 0));
+    }
+    let linked: Vec<bool> = from.iter().map(Option::is_some).collect();
+    let mut kept = Vec::with_capacity(arcs.len());
+    for a in arcs {
+        let left = from[a.u as usize].map(|(u, len)| (u, len + a.len));
+        if !linked[a.v as usize] {
+            from[a.v as usize] = left;
+        } else if let Some((u, len)) = left {
+            kept.push(Arc { u, len, ..*a });
+        }
+    }
+    let best = solve(x.len(), &kept, Some(x));
+    for v in (0..x.len()).filter(|&v| linked[v]) {
+        x[v] = best[v];
+    }
+    for a in arcs.iter().filter(|a| !linked[a.v as usize] && from[a.v as usize].is_some()) {
+        x[a.v as usize] = x[a.u as usize] + a.len;
+    }
+    for a in arcs.iter().rev().filter(|a| from[a.u as usize].is_none()) {
+        x[a.u as usize] = x[a.v as usize] - a.len;
+    }
 }
 
 /// All terms of the x problem, hard ones first, and the least distance of each vertex from the
