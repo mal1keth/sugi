@@ -1,9 +1,9 @@
 #!/bin/bash
-# Puts the public benchmark graphs and the synthetic ones into $DOT_BENCH.
+# Puts the public benchmark graphs and the synthetic ones into $SUGI_BENCH.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-mkdir -p "${DOT_BENCH:=$HOME/dot-bench}"/{raw,graphs,gen}
-cd "$DOT_BENCH"
+mkdir -p "${SUGI_BENCH:=$HOME/sugi-bench}"/{raw,graphs,gen}
+cd "$SUGI_BENCH"
 
 clone() { [ -d "raw/$1" ] || git clone -q --depth 1 "https://gist.github.com/$1.git" "raw/$1"; }
 index=6c6fc714fb60229ceded53025f1c67fe

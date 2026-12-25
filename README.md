@@ -1,4 +1,4 @@
-# dot
+# sugi
 
 Draws directed graphs in layers, like the `dot` program of Graphviz, and reads the same language.
 Written from scratch in Rust with no dependencies; it contains no Graphviz code.
@@ -11,9 +11,9 @@ Benchmarks: to be added.
 
 ## Use
 
-    dot graph.gv -o graph.svg
-    dot -Tplain graph.gv
-    dot -Grankdir=LR -Nshape=box -v graph.gv > graph.svg
+    sugi graph.gv -o graph.svg
+    sugi -Tplain graph.gv
+    sugi -Grankdir=LR -Nshape=box -v graph.gv > graph.svg
 
 `-T` takes `svg` (the default), `plain` or `dot` (the input with positions added). `-O` writes
 `graph.gv.svg` next to each input and `-v` prints the time spent in each phase. As a library:

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Times this repo's dot, scores its drawings and compares both with Graphviz.
+"""Times sugi, scores its drawings and compares both with Graphviz.
 
 usage: run.py [--ref | --fair] [graph.gv ...]      (default: every graph in the data directory)
 
 --ref first makes missing Graphviz results. --fair times Graphviz again right after ours, so that both
 see the same machine, and takes the best of three of anything under 5 s. All limits and
 times are CPU time, so other jobs on the machine do not cause failures. Environment:
-DOT_BENCH  data directory, see fetch.sh (~/dot-bench); Graphviz results are kept in its ref/
-DOT_REF    Graphviz dot ($DOT_BENCH/gv/bin/dot if there, else dot)
-DOT_BIN    binary to test (target/release/dot, built first)
-DOT_CAP    CPU seconds allowed per run (120); memory is capped at 2 GB
+SUGI_BENCH  data directory, see fetch.sh (~/sugi-bench); Graphviz results are kept in its ref/
+SUGI_REF    Graphviz dot ($SUGI_BENCH/gv/bin/dot if there, else dot)
+SUGI_BIN    binary to test (target/release/sugi, built first)
+SUGI_CAP    CPU seconds allowed per run (120); memory is capped at 2 GB
 """
 import glob
 import math
@@ -22,11 +22,11 @@ import sys
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA = os.environ.get("DOT_BENCH", os.path.expanduser("~/dot-bench"))
+DATA = os.environ.get("SUGI_BENCH", os.path.expanduser("~/sugi-bench"))
 LOCAL = f"{DATA}/gv/bin/dot"
-REF = os.environ.get("DOT_REF", LOCAL if os.path.exists(LOCAL) else "dot")
-BIN = os.environ.get("DOT_BIN", f"{REPO}/target/release/dot")
-CAP = int(os.environ.get("DOT_CAP", 120))
+REF = os.environ.get("SUGI_REF", LOCAL if os.path.exists(LOCAL) else "dot")
+BIN = os.environ.get("SUGI_BIN", f"{REPO}/target/release/sugi")
+CAP = int(os.environ.get("SUGI_CAP", 120))
 OUT = f"{REPO}/target/bench"
 # What must not grow. Small counts are noisy, so a loss also needs a difference of `floor`.
 METRICS = {"crossings": 5, "edge_len": 1, "area": 1, "bends": 5, "node_overlaps": 1,

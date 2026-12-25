@@ -1,6 +1,6 @@
 # Design
 
-A from-scratch `dot`: DOT in, layered drawing out. Goal: drawings at least as good as
+sugi (after Sugiyama, whose layered method it uses): DOT in, layered drawing out. Goal: drawings at least as good as
 Graphviz `dot` (crossings, edge length), in near-linear time. Zero dependencies.
 Built from published papers, never from Graphviz source code.
 

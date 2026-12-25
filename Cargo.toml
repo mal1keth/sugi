@@ -1,5 +1,5 @@
 [package]
-name = "dot"
+name = "sugi"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
@@ -9,3 +9,8 @@ description = "Fast layered graph drawing for the DOT language"
 codegen-units = 1
 panic = "abort"
 debug = 1
+
+# Has its own tests, which `cargo test` would otherwise skip.
+[[example]]
+name = "score"
+test = true

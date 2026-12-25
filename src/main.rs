@@ -1,11 +1,11 @@
-use dot::{Laps, layout, parse, plain, scene, svg};
 use std::{
     io::{Read, Write, stdin, stdout},
     process::{ExitCode, exit},
     time::Instant,
 };
+use sugi::{Laps, layout, parse, plain, scene, svg};
 
-const USAGE: &str = "usage: dot [-Tsvg|-Tplain|-Tdot] [-o file] [-O] [-Gname=value] [-Nname=value]
+const USAGE: &str = "usage: sugi [-Tsvg|-Tplain|-Tdot] [-o file] [-O] [-Gname=value] [-Nname=value]
            [-Ename=value] [-v] [-V] [file ...]
 Reads standard input if no file is given. -O writes next to each input; -v prints times.";
 
@@ -25,7 +25,7 @@ fn main() -> ExitCode {
     match options(&args).and_then(|o| run(&o)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("dot: {e}");
+            eprintln!("sugi: {e}");
             ExitCode::FAILURE
         }
     }
@@ -60,7 +60,7 @@ fn options(args: &[String]) -> Result<Options<'_>, String> {
             "v" => o.verbose = true,
             "K" | "q" => (),
             _ if letter == "V" || arg == "--version" => {
-                eprintln!("dot version {}", env!("CARGO_PKG_VERSION"));
+                eprintln!("sugi version {}", env!("CARGO_PKG_VERSION"));
                 exit(0);
             }
             "h" | "?" => {
