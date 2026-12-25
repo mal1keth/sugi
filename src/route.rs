@@ -5,7 +5,7 @@
 //! by cubics that are functions of y, which makes staying inside the gates cheap to check.
 use crate::{
     position::Coords,
-    types::{Input, Kind, Layers, Port, Pt, Splines, Vertex},
+    types::{EdgeIn, Input, Kind, Layers, Port, Pt, Splines, Vertex},
 };
 use std::collections::VecDeque;
 
@@ -17,7 +17,9 @@ pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<
     let mut labels = vec![None; input.edges.len()];
     for (v, p) in layers.verts.iter().zip(&at.verts) {
         if let Kind::Label(e) = v.kind {
-            labels[e as usize] = Some((p.0 + (v.right - v.left) / 2.0, p.1));
+            // Beside its edge, or above a flat one.
+            let gap = if v.left < v.right { CLEAR } else { 0.0 };
+            labels[e as usize] = Some((p.0 + (v.right - v.left) / 2.0 + gap, p.1));
         }
     }
     let mut curves = vec![Vec::new(); input.edges.len()];
@@ -25,29 +27,34 @@ pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<
         return (curves, labels);
     }
     let paths = &layers.paths;
-    let key = |e: usize| {
+    let ends = |e: usize| {
         let p = &paths[e];
-        let (a, b) = (p.first().copied(), p.last().copied());
-        (a.min(b), a.max(b), p.get(1).filter(|_| p.len() > 2))
+        (p.first().min(p.last()), p.first().max(p.last()))
     };
+    let key = |e: usize| (ends(e), paths[e].get(1).filter(|_| paths[e].len() > 2));
     let mut edges: Vec<usize> = (0..curves.len()).filter(|&e| !paths[e].is_empty()).collect();
-    edges.sort_by_key(|&e| key(e));
+    // Of flat edges those with a label come first, on top, then those with ports facing up.
+    let facing = |p: &Port| p.side.map_or(0, |d| (d.1 * 2.0) as i32);
+    let lane = |e: &EdgeIn| (e.label.is_none(), facing(&e.tail_port) + facing(&e.head_port));
+    edges.sort_by_key(|&e| (key(e), lane(&input.edges[e])));
     let view = View::new(input, layers, at);
-    let slots = slots(layers);
+    let slots = slots(layers, at);
     let mut router = Router { input, layers, at, view, slots, gates: vec![], out: vec![] };
-    for group in edges.chunk_by(|&a, &b| key(a) == key(b)) {
+    for pair in edges.chunk_by(|&a, &b| ends(a) == ends(b)) {
         let mut reach = 0.0;
-        for (i, &e) in group.iter().enumerate() {
-            let path = &paths[e];
-            router.out.clear();
-            if path.len() == 1 {
-                labels[e] = router.around(e, path[0], &mut reach);
-            } else if router.rank(path[0]) == router.rank(path[1]) {
-                router.beside(e, path, (i, group.len()), labels[e]);
-            } else {
-                router.down(e, path, (i, group.len()));
+        for group in pair.chunk_by(|&a, &b| key(a) == key(b)) {
+            for (i, &e) in group.iter().enumerate() {
+                let (path, slot) = (&paths[e], (i, group.len()));
+                router.out.clear();
+                if path.len() == 1 {
+                    labels[e] = router.around(e, path[0], &mut reach);
+                } else if router.rank(path[0]) == router.rank(path[1]) {
+                    router.beside(e, path, slot, labels[e]);
+                } else {
+                    router.down(e, path, slot, pair.len() > 1);
+                }
+                curves[e] = router.out.clone();
             }
-            curves[e] = router.out.clone();
         }
     }
     (curves, labels)
@@ -55,7 +62,7 @@ pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<
 
 /// Distance between `n` parallel edges.
 fn fan(input: &Input, n: usize) -> f64 {
-    input.nodesep / 2.0 / (1.0 + n as f64 / 16.0)
+    input.nodesep * 0.6 / (1.0 + n as f64 / 16.0)
 }
 
 /// A place among so many side by side.
@@ -63,18 +70,13 @@ type Slot = (usize, usize);
 
 /// The slots of each edge among all that leave its upper end downwards and its lower end upwards,
 /// ordered by where they go, so that edges squeezed past the same corner do not merge.
-fn slots(layers: &Layers) -> Vec<[Slot; 2]> {
-    let mut pos = vec![0; layers.verts.len()];
-    for row in &layers.ranks {
-        for (i, &v) in row.iter().enumerate() {
-            pos[v as usize] = i;
-        }
-    }
+fn slots(layers: &Layers, at: &Coords) -> Vec<[Slot; 2]> {
+    let pos = |v: u32| (at.verts[v as usize].0 * 8.0) as i64;
     let mut ends = Vec::with_capacity(2 * layers.paths.len());
     for (e, path) in layers.paths.iter().enumerate() {
         if let [a, b, ..] = path[..] {
             let (y, z) = (path[path.len() - 2], path[path.len() - 1]);
-            ends.extend([(a, 0, pos[b as usize], e), (z, 1, pos[y as usize], e)]);
+            ends.extend([(a, 0, pos(b), e), (z, 1, pos(y), e)]);
         }
     }
     ends.sort_unstable();
@@ -183,7 +185,7 @@ impl View {
                 Kind::Node(_) => see(wall.min(x - near)),
                 // An edge keeps to one side of its own label.
                 Kind::Label(_) if near > far => {
-                    see(x);
+                    see(x + 1.0);
                     self.near[side][v] = v as u32;
                 }
                 Kind::Label(_) => see(wall.min(x)),
@@ -235,11 +237,17 @@ impl Router<'_> {
         }
     }
 
+    /// Half the height of the layer of `v`, or of the space it needs if that is more.
+    fn half(&self, v: usize) -> f64 {
+        let band = self.at.bands[self.layers.verts[v].rank as usize];
+        (band.1 - self.at.verts[v].1).max(self.at.tall[v] + CLEAR)
+    }
+
     /// Adds the free space around `v` between two heights, which gets wider with the distance from
     /// its centre line as shorter neighbours end.
     fn gate(&mut self, v: u32, from: f64, to: f64, (i, n): Slot, step: f64) {
         let (view, verts, v) = (&self.view, &self.at.verts, v as usize);
-        let band = self.at.bands[self.layers.verts[v].rank as usize].1 - verts[v].1;
+        let band = self.half(v);
         let (left, right) = view.free[v];
         let step = step.min((right - left) / 2.0 / n as f64);
         let edge = |side: usize, w: u32| match (side, &self.layers.verts[w as usize]) {
@@ -305,8 +313,9 @@ impl Router<'_> {
         self.gates[first..].sort_by(|a, b| a.top.total_cmp(&b.top));
     }
 
-    /// The `i`th of `n` parallel edges between different layers.
-    fn down(&mut self, e: usize, path: &[u32], (i, n): Slot) {
+    /// The `i`th of `n` edges along one path between different layers. If it is not the only one
+    /// between its ends, a point halfway keeps it apart from the others.
+    fn down(&mut self, e: usize, path: &[u32], (i, n): Slot, apart: bool) {
         let edge = &self.input.edges[e];
         let (top, bottom) = (path[0], path[path.len() - 1]);
         let up = self.layers.verts[top as usize].kind != Kind::Node(edge.tail as u32);
@@ -322,8 +331,22 @@ impl Router<'_> {
         let band = |v: u32| self.at.bands[self.layers.verts[v as usize].rank as usize];
         let (after, before) = (band(top).1, band(bottom).0);
         self.gate(top, start.1, after, first, CLEAR);
-        for &v in &path[1..path.len() - 1] {
-            self.gate(v, f64::NEG_INFINITY, f64::INFINITY, (i, n), fan(self.input, n));
+        let offset = fan(self.input, n) * (i as f64 - (n - 1) as f64 / 2.0);
+        if apart && path.len() == 2 {
+            // The offset counts across the edge, which may run nearly sideways.
+            let (y, lean) = ((after + before) / 2.0, slope(start, end));
+            let x = start.0 + (y - start.1) * lean + offset * lean.hypot(1.0);
+            self.gates.push(Gate { top: y, bottom: y, left: x, right: x });
+        }
+        for (k, &v) in path.iter().enumerate().take(path.len() - 1).skip(1) {
+            if apart && k == path.len() / 2 {
+                let ((left, right), (x, y)) =
+                    (self.view.free[v as usize], self.at.verts[v as usize]);
+                let (x, half) = ((x + offset).max(left).min(right), self.half(v as usize));
+                self.gates.push(Gate { top: y - half, bottom: y + half, left: x, right: x });
+            } else {
+                self.gate(v, f64::NEG_INFINITY, f64::INFINITY, (i, n), fan(self.input, n));
+            }
         }
         self.gate(bottom, before, end.1, last, CLEAR);
 
@@ -331,16 +354,15 @@ impl Router<'_> {
             self.out.push(start);
         }
         if end.1 - start.1 < 1.0 || self.input.splines == Splines::Line {
-            self.line(end);
+            line(&mut self.out, end);
         } else if self.input.splines == Splines::Ortho {
             self.steps(end, e);
         } else {
             let knots = taut(start, end, &self.gates);
             if self.input.splines == Splines::Polyline {
-                knots[1..].iter().for_each(|&k| self.line(k));
+                knots[1..].iter().for_each(|&k| line(&mut self.out, k));
             } else {
-                let offset = fan(self.input, n) * (i as f64 - (n - 1) as f64 / 2.0);
-                self.smooth(&knots, enter, exit, offset);
+                self.smooth(&knots, enter, exit);
             }
         }
         self.out.extend(tail.iter().rev().skip(1));
@@ -392,7 +414,7 @@ impl Router<'_> {
             // Stay clear of the layers above and below.
             let out = reach.abs().min(self.input.ranksep / 2.0);
             let pull = |p: Pt, port: &Port, dx: f64| match port.side {
-                Some(d) => (p.0 + d.0 * out, p.1 + d.1 * out),
+                Some(d) => (p.0 + d.0 * out, p.1 + d.1 * out + bow),
                 None => (p.0 + dx, p.1 + bow),
             };
             let c = pull(a, &edge.tail_port, reach);
@@ -401,9 +423,15 @@ impl Router<'_> {
         }
         let band = self.at.bands[self.rank(path[0])];
         let span = f64::from(between);
-        let rise = CLEAR * (1 + i) as f64 + self.input.ranksep / 2.0 * span / (span + 4.0);
+        // Lanes from the top down, first those next to a label. A lone edge rises with its span.
+        let lane = fan(self.input, n);
+        let over = if n == 1 { self.input.ranksep / 2.0 * span / (span + 4.0) } else { 0.0 };
+        let rise = CLEAR + lane * (n - 1 - i) as f64 + over;
         let y = match (label, edge.label) {
-            (Some(p), Some(l)) => p.1 + l.1 / 2.0 + 1.0,
+            (Some(p), Some(l)) => {
+                let top = p.1 + l.1 / 2.0 + CLEAR;
+                top + (lane * i as f64).min((band.0 - CLEAR - top).max(0.0))
+            }
             _ if under => band.1 + rise,
             _ => band.0 - rise,
         };
@@ -418,7 +446,7 @@ impl Router<'_> {
             line(&mut self.out, (x.1, y));
             corner(&mut self.out, b, false);
         } else {
-            [(a.0, y), (b.0, y), b].iter().for_each(|&p| self.line(p));
+            [(a.0, y), (b.0, y), b].iter().for_each(|&p| line(&mut self.out, p));
         }
     }
 
@@ -434,7 +462,7 @@ impl Router<'_> {
         self.out.push(a);
         if self.input.splines == Splines::Ortho {
             let corners = [(a.0, c.1 - y), (x, c.1 - y), (x, c.1 + y), (b.0, c.1 + y), b];
-            corners.iter().for_each(|&p| self.line(p));
+            corners.iter().for_each(|&p| line(&mut self.out, p));
         } else {
             let pull = |p: Pt, port: &Port, y: f64| match port.side {
                 Some(d) => (p.0 + d.0 * sep, p.1 + d.1 * sep),
@@ -443,11 +471,7 @@ impl Router<'_> {
             self.out.extend([pull(a, &edge.tail_port, -y * 1.5), (x, c.1 - y), (x, c.1)]);
             self.out.extend([(x, c.1 + y), pull(b, &edge.head_port, y * 1.5), b]);
         }
-        edge.label.map(|l| (x + sep / 8.0 + l.0 / 2.0, c.1))
-    }
-
-    fn line(&mut self, to: Pt) {
-        line(&mut self.out, to);
+        edge.label.map(|l| (x + CLEAR + l.0 / 2.0, c.1))
     }
 
     /// Axis-parallel route: straight down, stepping aside only where a gate demands it.
@@ -462,25 +486,19 @@ impl Router<'_> {
             let x = at.0.min(gate.right).max(gate.left);
             if x != at.0 {
                 let y = at.1 + (gate.top - at.1) * share;
-                self.line((at.0, y));
-                self.line((x, y));
+                line(&mut self.out, (at.0, y));
+                line(&mut self.out, (x, y));
             }
             at = (x, gate.bottom);
         }
-        self.line(end);
+        line(&mut self.out, end);
     }
 
     /// Rounds the string into few cubics that still pass the gates.
-    fn smooth(&mut self, knots: &[Pt], enter: Option<f64>, exit: Option<f64>, offset: f64) {
+    fn smooth(&mut self, knots: &[Pt], enter: Option<f64>, exit: Option<f64>) {
         let n = knots.len();
         let first = slope(knots[0], knots[1]);
         let last = slope(knots[n - 2], knots[n - 1]);
-        // A parallel edge without corners bows out.
-        let bow = 4.0 * offset / (knots[1].1 - knots[0].1);
-        let ends = [(knots[0], first + bow), (knots[1], last - bow)];
-        if n == 2 && offset != 0.0 && self.clear(ends[0], ends[1], 0) {
-            return self.cubic(ends[0], ends[1]);
-        }
         let mut dirs = vec![enter.unwrap_or(first)];
         dirs.extend(knots.windows(3).map(|k| {
             // The steeper side stays straight and the flatter one turns, in the gap between
@@ -507,17 +525,19 @@ impl Router<'_> {
     fn tight(&mut self, a: (Pt, f64), b: (Pt, f64), gate: usize) {
         let s = slope(a.0, b.0);
         let part = |t: f64| ((a.0.0 + (b.0.0 - a.0.0) * t, a.0.1 + (b.0.1 - a.0.1) * t), s);
-        let sizes = || [0.5, 0.25, 0.125, 0.0625].into_iter();
-        let head = sizes().find(|&t| self.clear(a, part(t), gate));
-        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, gate));
-        if let Some(t) = head {
-            self.cubic(a, part(t));
+        let size = |fits: &dyn Fn(f64) -> bool| {
+            [0.5, 0.25, 0.125, 0.0625].into_iter().find(|&t| fits(t)).unwrap_or(0.0)
+        };
+        let head = size(&|t| self.clear(a, part(t), gate));
+        let tail = size(&|t| self.clear(part(1.0 - t), b, gate));
+        if head > 0.0 {
+            self.cubic(a, part(head));
         }
-        if head.unwrap_or(0.0) + tail.unwrap_or(0.0) < 1.0 {
-            self.line(part(1.0 - tail.unwrap_or(0.0)).0);
+        if head + tail < 1.0 {
+            line(&mut self.out, part(1.0 - tail).0);
         }
-        if let Some(t) = tail {
-            self.cubic(part(1.0 - t), b);
+        if tail > 0.0 {
+            self.cubic(part(1.0 - tail), b);
         }
     }
 
@@ -631,11 +651,14 @@ mod tests {
     use super::*;
     use crate::position::tests::random;
 
-    fn sample(c: &[Pt], t: f64) -> Pt {
-        let u = 1.0 - t;
-        let mix =
-            |p: [f64; 4]| u * u * u * p[0] + 3.0 * u * t * (u * p[1] + t * p[2]) + t * t * t * p[3];
-        (mix([c[0].0, c[1].0, c[2].0, c[3].0]), mix([c[0].1, c[1].1, c[2].1, c[3].1]))
+    fn points(curve: &[Pt]) -> Vec<Pt> {
+        let mid = |a: Pt, b: Pt, t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        let point = |c: &[Pt], t: f64| {
+            let (p, q, r) = (mid(c[0], c[1], t), mid(c[1], c[2], t), mid(c[2], c[3], t));
+            mid(mid(p, q, t), mid(q, r, t), t)
+        };
+        let pieces = curve.windows(4).step_by(3);
+        pieces.flat_map(|c| (0..=32).map(move |i| point(c, f64::from(i) / 32.0))).collect()
     }
 
     #[test]
@@ -653,23 +676,55 @@ mod tests {
                 };
                 at_port(edge.tail, &edge.tail_port, curve[0]);
                 at_port(edge.head, &edge.head_port, curve[curve.len() - 1]);
-                if input.splines == Splines::Line {
-                    continue;
-                }
-                for piece in curve.windows(4).step_by(3) {
-                    for p in (0..=32).map(|i| sample(piece, f64::from(i) / 32.0)) {
-                        assert!(p.0.is_finite() && p.1.is_finite());
-                        for (n, &(w, h)) in input.nodes.iter().enumerate() {
-                            let c = at.verts[n];
-                            let (dx, dy) = ((p.0 - c.0).abs() * 2.0, (p.1 - c.1).abs() * 2.0);
-                            let inside = match input.round[n] {
-                                true => (dx * h).hypot(dy * w) < w * h,
-                                false => dx < w && dy < h,
-                            };
-                            let own = n == edge.tail || n == edge.head;
-                            assert!(own || !inside, "seed {seed} edge {e} {edge:?} hits {n}");
-                        }
+                for p in points(curve).into_iter().filter(|_| input.splines != Splines::Line) {
+                    assert!(p.0.is_finite() && p.1.is_finite());
+                    for (n, &(w, h)) in input.nodes.iter().enumerate() {
+                        let c = at.verts[n];
+                        let (dx, dy) = ((p.0 - c.0).abs() * 2.0, (p.1 - c.1).abs() * 2.0);
+                        let inside = match input.round[n] {
+                            true => (dx * h).hypot(dy * w) < w * h,
+                            false => dx < w && dy < h,
+                        };
+                        let own = n == edge.tail || n == edge.head;
+                        assert!(own || !inside, "seed {seed} edge {e} {edge:?} hits {n}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn labels_keep_off_their_edge() {
+        for seed in 1..300 {
+            let (input, layers, at) = random(seed);
+            let (curves, labels) = route(&input, &layers, &at);
+            for (e, edge) in input.edges.iter().enumerate() {
+                let Some(((w, h), c)) = edge.label.zip(labels[e]) else { continue };
+                for p in points(&curves[e]) {
+                    let (dx, dy) = ((p.0 - c.0).abs() - w / 2.0, (p.1 - c.1).abs() - h / 2.0);
+                    let gap = dx.max(0.0).hypot(dy.max(0.0));
+                    assert!(gap > 2.9, "seed {seed} edge {e} {gap} {edge:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edges_between_the_same_nodes_are_apart() {
+        for seed in 1..300 {
+            let (input, layers, at) = random(seed);
+            let (curves, _) = route(&input, &layers, &at);
+            let curves: Vec<_> = curves.iter().map(|c| points(c)).collect();
+            for (e, a) in input.edges.iter().enumerate().filter(|(_, a)| a.tail != a.head) {
+                let same =
+                    |b: &EdgeIn| [(b.tail, b.head), (b.head, b.tail)].contains(&(a.tail, a.head));
+                for f in (0..e).filter(|&f| same(&input.edges[f])) {
+                    let gap = |p: &Pt| {
+                        let gaps = curves[f].iter().map(|q| (p.0 - q.0).hypot(p.1 - q.1));
+                        gaps.fold(f64::INFINITY, f64::min)
+                    };
+                    let widest = curves[e].iter().map(gap).fold(0.0, f64::max);
+                    assert!(widest > 5.9, "seed {seed} edges {e} {f} {widest}");
                 }
             }
         }
