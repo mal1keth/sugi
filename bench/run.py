@@ -31,6 +31,15 @@ METRICS = {"crossings": 5, "edge_len": 1, "area": 1, "bends": 5, "node_overlaps"
            "edge_node_hits": 3, "up_edges": 3}
 
 
+def complete(path):
+    """Whether a run got to the last line of its output."""
+    if not os.path.exists(path):
+        return False
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - 5))
+        return f.read().strip() == b"stop"
+
+
 def run(binary, graph, out):
     """User seconds, wall seconds, peak MB and whether it worked."""
     def limit():
@@ -41,14 +50,11 @@ def run(binary, graph, out):
                          preexec_fn=limit)
     _, status, use = os.wait4(p.pid, 0)
     p.returncode = status
-    done = status == 0 and os.path.exists(out) and os.path.getsize(out) > 0
-    return use.ru_utime, time.monotonic() - start, use.ru_maxrss / 1024, done
+    return use.ru_utime, time.monotonic() - start, use.ru_maxrss / 1024, status == 0 and complete(out)
 
 
 def score(path):
-    """Metric name to number; None if there is no drawing."""
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-        return None
+    """Metric name to number."""
     text = subprocess.run([f"{REPO}/target/release/examples/score", "-H", path],
                           capture_output=True, text=True, check=True).stdout
     head, line = (row.split("\t")[1:] for row in text.splitlines())
@@ -92,6 +98,8 @@ def main():
         if os.path.dirname(graph).endswith("/gen"):
             name = "gen_" + name
         ref = f"{DATA}/ref/{name}.plain"
+        if name in times and times[name][1] and not complete(ref):
+            del times[name]
         if make_ref and name not in times:
             user, wall, _, ok = run(REF, graph, ref)
             times[name] = (user, ok)
