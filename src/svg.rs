@@ -64,7 +64,8 @@ fn escape(out: &mut String, s: &str) {
     out.extend(rest.chars().filter(|&c| c >= ' ' || c == '\n' || c == '\t'));
 }
 
-/// Appends ` name="color"`, plus the opacity if it has one. Of a list, the first colour counts.
+/// Appends ` name="color"`, plus the opacity if it has one. Of a list the first colour
+/// counts; an empty one is none.
 pub fn paint(out: &mut String, name: &str, color: &str) {
     let c = color.split(':').next().unwrap_or("");
     let c = c.split(';').next().unwrap_or("").trim();
@@ -78,7 +79,7 @@ pub fn paint(out: &mut String, name: &str, color: &str) {
         c = c[..7].to_string().into();
     } else if let [h, s, v] = numbers[..] {
         c = hsv(h, s, v).into();
-    } else if c == "transparent" {
+    } else if c.is_empty() || c == "transparent" {
         c = "none".into();
     } else if c.ends_with(|x: char| x.is_ascii_digit()) && !c.starts_with('#') {
         // X11 shades such as `gray50` or `red3`, which SVG does not know.
@@ -135,11 +136,11 @@ impl Style {
         s
     }
 
-    /// Fill and stroke attributes; an empty stroke colour means no border.
+    /// Fill and stroke attributes; an empty colour means none.
     fn pen(&self, fill: &str, stroke: &str) -> String {
         let mut out = String::new();
-        paint(&mut out, "fill", if fill.is_empty() { "none" } else { fill });
-        paint(&mut out, "stroke", if stroke.is_empty() { "none" } else { stroke });
+        paint(&mut out, "fill", fill);
+        paint(&mut out, "stroke", stroke);
         if self.width != 1.0 {
             attr(&mut out, "stroke-width", self.width);
         }
@@ -150,22 +151,19 @@ impl Style {
     }
 }
 
-fn polygon(out: &mut String, pen: &str, points: impl IntoIterator<Item = Pt>) {
-    let _ = write!(out, "<polygon{pen} points=\"");
-    points.into_iter().for_each(|p| {
+/// A `polygon` or `polyline`.
+fn poly(out: &mut String, tag: &str, pen: &str, points: impl IntoIterator<Item = Pt>) {
+    let _ = write!(out, "<{tag}{pen} points=\"");
+    for p in points {
         pt(out, p);
         out.push(' ');
-    });
+    }
     out.pop();
     out.push_str("\"/>\n");
 }
 
 fn line(out: &mut String, pen: &str, a: Pt, b: Pt) {
-    let _ = write!(out, "<polyline{pen} points=\"");
-    pt(out, a);
-    out.push(' ');
-    pt(out, b);
-    out.push_str("\"/>\n");
+    poly(out, "polyline", pen, [a, b]);
 }
 
 fn ellipse(out: &mut String, pen: &str, c: Pt, rx: f64, ry: f64) {
@@ -176,15 +174,11 @@ fn ellipse(out: &mut String, pen: &str, c: Pt, rx: f64, ry: f64) {
     out.push_str("/>\n");
 }
 
-fn corners([l, t, r, b]: Rect) -> [Pt; 4] {
-    [(l, t), (r, t), (r, b), (l, b)]
-}
-
 pub fn rect(out: &mut String, pen: &str, r: Rect, rounded: bool) {
-    if !rounded {
-        return polygon(out, pen, corners(r));
-    }
     let [l, t, right, b] = r;
+    if !rounded {
+        return poly(out, "polygon", pen, [(l, t), (right, t), (right, b), (l, b)]);
+    }
     let k = 12f64.min((right - l) / 3.0).min((b - t) / 3.0);
     let _ = write!(out, "<path{pen} d=\"M");
     pt(out, (l + k, t));
@@ -330,9 +324,8 @@ pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
         escape(out, &g.subs[0].name);
         out.push_str("</title>\n");
     }
-    let plain_style =
-        Style { filled: true, rounded: false, invisible: false, dash: "", width: 1.0 };
-    let pen = plain_style.pen(root.get(K::bgcolor).unwrap_or("white"), "");
+    let mut pen = String::new();
+    paint(&mut pen, "fill", root.get(K::bgcolor).unwrap_or("white"));
     rect(out, &pen, [-pad, -pad, l.size.0 + pad, l.size.1 + pad], false);
     if let Some(t) = &s.label {
         let half = (t.size().1 + 8.0) / 2.0;
@@ -417,32 +410,38 @@ fn outline(n: &NodeArt, c: Pt, style: &Style, fill: &str, stroke: &str, out: &mu
         match &n.shape.form {
             Form::Ellipse => ellipse(out, &pen, c, x, y),
             Form::Poly(p) => {
-                polygon(out, &pen, p.iter().map(|p| (c.0 + p.0 * x * 2.0, c.1 + p.1 * y * 2.0)));
+                poly(
+                    out,
+                    "polygon",
+                    &pen,
+                    p.iter().map(|p| (c.0 + p.0 * x * 2.0, c.1 + p.1 * y * 2.0)),
+                );
             }
             Form::Note => {
-                polygon(out, &pen, [(l, t), (r - 6.0, t), (r, t + 6.0), (r, b), (l, b)]);
+                poly(out, "polygon", &pen, [(l, t), (r - 6.0, t), (r, t + 6.0), (r, b), (l, b)]);
                 line(out, &pen, (r - 6.0, t), (r - 6.0, t + 6.0));
                 line(out, &pen, (r - 6.0, t + 6.0), (r, t + 6.0));
             }
             Form::Cylinder => {
+                // Body with both lids, then the front edge of the top one.
+                let mut path = String::new();
                 let k = (b - t) / 11.0;
-                let lid = |out: &mut String, sweep: u32, end: Pt| {
-                    let _ = write!(out, "A");
-                    pt(out, (x, k));
-                    let _ = write!(out, " 0 0 {sweep} ");
-                    pt(out, end);
-                };
-                let _ = write!(out, "<path{pen} d=\"M");
-                pt(out, (l, t + k));
-                lid(out, 1, (r, t + k));
-                out.push('L');
-                pt(out, (r, b - k));
-                lid(out, 1, (l, b - k));
-                out.push('z');
-                out.push('M');
-                pt(out, (l, t + k));
-                lid(out, 0, (r, t + k));
-                out.push_str("\"/>\n");
+                for (command, p, sweep) in [
+                    ("M", (l, t + k), None),
+                    ("A", (r, t + k), Some(1)),
+                    ("L", (r, b - k), None),
+                    ("A", (l, b - k), Some(1)),
+                    ("zM", (l, t + k), None),
+                    ("A", (r, t + k), Some(0)),
+                ] {
+                    path.push_str(command);
+                    if let Some(sweep) = sweep {
+                        pt(&mut path, (x, k));
+                        let _ = write!(path, " 0 0 {sweep} ");
+                    }
+                    pt(&mut path, p);
+                }
+                let _ = writeln!(out, "<path{pen} d=\"{path}\"/>");
             }
             form => rect(out, &pen, [l, t, r, b], style.rounded || *form == Form::Mrecord),
         }
@@ -479,11 +478,13 @@ fn draw_edge(s: &Scene, l: &Layout, i: usize, out: &mut String) {
     if let Some(Drawn { points, marks, ends }) = edge(s, l, i, &a) {
         let _ = write!(out, "<path{} d=\"M", style.pen("", color));
         for (i, &p) in points.iter().enumerate() {
-            out.push_str(["C", " ", " "][(i + 2) % 3].trim_start_matches(if i == 0 {
+            out.push_str(if i == 1 {
+                "C"
+            } else if i > 1 {
                 " "
             } else {
                 ""
-            }));
+            });
             pt(out, p);
         }
         out.push_str("\"/>\n");
@@ -492,7 +493,7 @@ fn draw_edge(s: &Scene, l: &Layout, i: usize, out: &mut String) {
         for m in marks {
             let pen = |filled| solid.pen(if filled { fill } else { "" }, color);
             match m {
-                Mark::Poly(p, filled) => polygon(out, &pen(filled), p),
+                Mark::Poly(p, filled) => poly(out, "polygon", &pen(filled), p),
                 Mark::Line(a, b) => line(out, &pen(false), a, b),
                 Mark::Dot(c, r, filled) => ellipse(out, &pen(filled), c, r, r),
             }

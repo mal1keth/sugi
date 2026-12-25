@@ -487,19 +487,8 @@ impl<'a> Parser<'a> {
         let mut root =
             Scope { sub: 0, node_attrs: NONE, edge_attrs: NONE, starts: vec![], ends: vec![] };
         for &(kind, k, v) in cli {
-            let list = match kind {
-                'G' => &mut self.g.subs[0].attrs,
-                'N' => &mut root.node_attrs,
-                _ => &mut root.edge_attrs,
-            };
-            let mut head = *list;
-            let key = self.key(k.into());
-            self.g.replace(&mut head, key, Val { text: v.into(), html: false });
-            match kind {
-                'G' => self.g.subs[0].attrs = head,
-                'N' => root.node_attrs = head,
-                _ => root.edge_attrs = head,
-            }
+            let attr = (self.key(k.into()), Val { text: v.into(), html: false });
+            self.set(&mut root, kind, vec![attr]);
         }
         self.body(root)
     }
@@ -512,6 +501,23 @@ impl<'a> Parser<'a> {
         self.g.keys.push(name.clone());
         self.keys.insert(name, k);
         k
+    }
+
+    /// Changes the graph's own attributes (`G`), or the defaults for nodes or edges, from here on.
+    fn set(&mut self, s: &mut Scope, kind: char, attrs: Vec<(u32, Val<'a>)>) {
+        let mut head = match kind {
+            'G' => self.g.subs[s.sub as usize].attrs,
+            'N' => s.node_attrs,
+            _ => s.edge_attrs,
+        };
+        for (k, v) in attrs {
+            self.g.replace(&mut head, k, v);
+        }
+        match kind {
+            'G' => self.g.subs[s.sub as usize].attrs = head,
+            'N' => s.node_attrs = head,
+            _ => s.edge_attrs = head,
+        }
     }
 
     /// Statements up to the brace closing `root`. Nesting uses a stack, not recursion.
@@ -559,19 +565,14 @@ impl<'a> Parser<'a> {
                         return self.lex.fail("expected '['");
                     }
                     let attrs = self.attr_lists()?;
-                    let mut head = match kind {
-                        "graph" => self.g.subs[s.sub as usize].attrs,
-                        "node" => s.node_attrs,
-                        _ => s.edge_attrs,
+                    let kind = if kind == "graph" {
+                        'G'
+                    } else if kind == "node" {
+                        'N'
+                    } else {
+                        'E'
                     };
-                    for (k, v) in attrs {
-                        self.g.replace(&mut head, k, v);
-                    }
-                    match kind {
-                        "graph" => self.g.subs[s.sub as usize].attrs = head,
-                        "node" => s.node_attrs = head,
-                        _ => s.edge_attrs = head,
-                    }
+                    self.set(&mut s, kind, attrs);
                     continue;
                 }
                 Tok::Id(_) => {
@@ -579,9 +580,7 @@ impl<'a> Parser<'a> {
                     if !pending && self.lex.eat(b'=')? {
                         let val = self.lex.id()?;
                         let key = self.key(id);
-                        let mut head = self.g.subs[s.sub as usize].attrs;
-                        self.g.replace(&mut head, key, val);
-                        self.g.subs[s.sub as usize].attrs = head;
+                        self.set(&mut s, 'G', vec![(key, val)]);
                         continue;
                     }
                     s.starts.push(s.ends.len());

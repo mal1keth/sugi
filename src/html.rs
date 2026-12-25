@@ -371,8 +371,8 @@ impl Table<'_> {
 impl Look<'_> {
     fn draw(&self, out: &mut String, at: Pt, border: f64) {
         let mut pen = String::new();
-        svg::paint(&mut pen, "fill", self.fill.unwrap_or("none"));
-        svg::paint(&mut pen, "stroke", if border > 0.0 { self.color } else { "none" });
+        svg::paint(&mut pen, "fill", self.fill.unwrap_or(""));
+        svg::paint(&mut pen, "stroke", if border > 0.0 { self.color } else { "" });
         if border > 1.0 {
             pen.push_str(&format!(" stroke-width=\"{border}\""));
         }
