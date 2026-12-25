@@ -698,17 +698,18 @@ impl Search {
         let size = self.size(self.comps[c].rows.clone());
         // In steps, not seconds, so that results do not depend on the machine.
         let all = (self.g.owner.len() + 2 * self.g.ends[UP].len()) as u64;
-        let budget = size * (40 + (30_000_000 / all.max(1)).min(1500));
+        let budget = size * (40 + (60_000_000 / all.max(1)).min(1500));
         let limit = self.work + budget;
         let sweeps = (budget / (7 * size)).min(100) as usize;
         let explore = self.work + budget / 3;
         let first = sweeps.min(10);
         let mut best = (u64::MAX, vec![]);
-        let (mut pick, mut dull, mut curved) = (0, 0, false);
+        let huge = budget < 60 * size;
+        let (mut pick, mut dull, mut curved) = (0, 0, huge);
         while best.0 > 0 && dull < 3 && self.work < explore {
             // Where the search starts can matter a lot, and shows early.
             let mut warm = (u64::MAX, vec![]);
-            let race = if best.0 == u64::MAX && budget > 60 * size { 3 } else { 1 };
+            let race = if best.0 == u64::MAX && !huge { 3 } else { 1 };
             for _ in 0..race {
                 self.visit(c, (verts.start + pick % verts.len()) as u32);
                 pick = pick.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15) >> 3;
@@ -719,7 +720,7 @@ impl Search {
                     }
                     self.sweep(c, i % 2 == 0, 0.001);
                     // Counting takes longer than sweeping.
-                    if budget > 100 * size || i + 2 >= first {
+                    if budget > 500 * size || i + 2 >= first {
                         warm = warm.min(self.save(c));
                     }
                 }
@@ -729,7 +730,7 @@ impl Search {
             }
             // The two-sided sweeps can fold a graph that was nearly flat, so see what works.
             let mut here = (u64::MAX, vec![]);
-            let ways = if best.0 == u64::MAX { vec![false, true] } else { vec![curved] };
+            let ways = if best.0 == u64::MAX && !huge { vec![false, true] } else { vec![curved] };
             for two_sided in ways {
                 self.restore(c, &warm.1);
                 for i in (0..sweeps).filter(|_| two_sided && here.0 > 0) {
@@ -754,6 +755,8 @@ impl Search {
                 break;
             }
             let crossed = self.crossed(c);
+            // First nearby, then further and further away.
+            let reach = 16 << (2 * round.min(5));
             let mut gain = 0;
             if round == 0 {
                 chains = self.chains(c);
@@ -763,12 +766,12 @@ impl Search {
                 .filter(|chain| chain.iter().any(|&v| crossed[v as usize - verts.start]))
             {
                 if self.work < limit {
-                    gain += self.reroute(chain, 16);
+                    gain += self.reroute(chain, reach);
                 }
             }
             gain += self.settle(c, limit);
             // Finding the branches takes a while.
-            if gain <= total / 128 && self.work + 20 * size < limit {
+            if gain <= total / 32 && self.work + 20 * size < limit {
                 let crossed = self.crossed(c);
                 if branches.is_empty() {
                     branches.extend(self.branches(c, false).into_iter().map(|b| (b, false)));
