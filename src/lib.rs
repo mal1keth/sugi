@@ -5,7 +5,10 @@ pub mod parse;
 pub mod position;
 pub mod rank;
 pub mod route;
+pub mod scene;
+pub mod shape;
 pub mod simplex;
+pub mod text;
 pub mod types;
 
 use types::{Input, Kind, Layout};

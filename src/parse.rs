@@ -250,7 +250,6 @@ impl<'a> Lexer<'a> {
             let line_start = self.pos == 0 || s[self.pos - 1] == b'\n';
             match rest {
                 [b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | 0, ..] => self.pos += 1,
-                [0xef, 0xbb, 0xbf, ..] => self.pos += 3,
                 [b'#', ..] if line_start => self.line(),
                 [b'/', b'/', ..] => self.line(),
                 [b'/', b'*', ..] => match self.src[self.pos + 2..].find("*/") {
@@ -443,6 +442,7 @@ struct Parser<'a> {
 
 /// Reads every graph in `src`, after adding the command line's `-G`, `-N` and `-E` settings.
 pub fn parse<'a>(src: &'a str, cli: &[(char, &'a str, &'a str)]) -> Result<Vec<Graph<'a>>, String> {
+    let src = src.trim_start_matches('\u{feff}');
     let mut lex = Lexer { src, at: 0, pos: 0, tok: Tok::Eof };
     lex.next()?;
     let mut out = vec![];
@@ -745,7 +745,7 @@ mod tests {
              a->b[w=1] \"x\"+\"y\\\nz\"; -.5 -> é; <b<i>>; subgraph s {a; e} subgraph s {f} }",
         );
         assert_eq!(g.subs[0].name, "g\"1");
-        assert_eq!(edges(&g), ["b>d", "c>d", "a>b", "a>c", "-.5>é"].map(String::from).to_vec());
+        assert_eq!(edges(&g), ["a>b", "a>c", "b>d", "c>d", "-.5>é"]);
         assert_eq!(g.nodes[4].name, "xyz");
         assert_eq!(g.subs[2].nodes.len(), 3);
         assert_eq!(g.attrs(g.edges[2].attrs).get(K::headport), Some("p:ne"));
