@@ -33,7 +33,8 @@ pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<
     let mut edges: Vec<usize> = (0..curves.len()).filter(|&e| !paths[e].is_empty()).collect();
     edges.sort_by_key(|&e| key(e));
     let (free, solid) = surroundings(layers, at);
-    let mut router = Router { input, layers, at, free, solid, gates: vec![], out: vec![] };
+    let slots = slots(layers);
+    let mut router = Router { input, layers, at, free, solid, slots, gates: vec![], out: vec![] };
     for group in edges.chunk_by(|&a, &b| key(a) == key(b)) {
         let mut reach = 0.0;
         for (i, &e) in group.iter().enumerate() {
@@ -55,6 +56,35 @@ pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<
 /// Distance between `n` parallel edges.
 pub fn fan(input: &Input, n: usize) -> f64 {
     input.nodesep / 2.0 / (1.0 + n as f64 / 16.0)
+}
+
+/// A place among so many side by side.
+type Slot = (usize, usize);
+
+/// The slots of each edge among all that leave its upper end downwards and its lower end upwards,
+/// ordered by where they go, so that edges squeezed past the same corner do not merge.
+fn slots(layers: &Layers) -> Vec<[Slot; 2]> {
+    let mut pos = vec![0; layers.verts.len()];
+    for row in &layers.ranks {
+        for (i, &v) in row.iter().enumerate() {
+            pos[v as usize] = i;
+        }
+    }
+    let mut ends = Vec::with_capacity(2 * layers.paths.len());
+    for (e, path) in layers.paths.iter().enumerate() {
+        if let [a, b, ..] = path[..] {
+            let (y, z) = (path[path.len() - 2], path[path.len() - 1]);
+            ends.extend([(a, 0, pos[b as usize], e), (z, 1, pos[y as usize], e)]);
+        }
+    }
+    ends.sort_unstable();
+    let mut slots = vec![[(0, 1); 2]; layers.paths.len()];
+    for group in ends.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        for (i, &(_, end, _, e)) in group.iter().enumerate() {
+            slots[e][end] = (i, group.len());
+        }
+    }
+    slots
 }
 
 /// For each vertex the free interval around it on its layer, and the number of nodes and labels
@@ -129,6 +159,7 @@ struct Router<'a> {
     at: &'a Coords,
     free: Vec<(f64, f64)>,
     solid: Vec<u32>,
+    slots: Vec<[Slot; 2]>,
     gates: Vec<Gate>,
     out: Vec<Pt>,
 }
@@ -161,7 +192,7 @@ impl Router<'_> {
     }
 
     /// The `i`th of `n` parallel edges between different layers.
-    fn down(&mut self, e: usize, path: &[u32], (i, n): (usize, usize)) {
+    fn down(&mut self, e: usize, path: &[u32], (i, n): Slot) {
         let edge = &self.input.edges[e];
         let (top, bottom) = (path[0], path[path.len() - 1]);
         let up = self.layers.verts[top as usize].kind != Kind::Node(edge.tail as u32);
@@ -173,22 +204,22 @@ impl Router<'_> {
         self.out.extend(lead);
 
         self.gates.clear();
-        // Parallel edges share the gates, side by side.
-        let mut gate = |v: u32, top: f64, bottom: f64| {
+        let mut gate = |v: u32, top: f64, bottom: f64, (i, n): Slot, step: f64| {
             let (mut left, mut right) = self.free[v as usize];
             if left.is_finite() || right.is_finite() {
-                let step = fan(self.input, n).min((right - left) / 2.0 / n as f64);
+                let step = step.min((right - left) / 2.0 / n as f64);
                 left += step * i as f64;
                 right -= step * (n - 1 - i) as f64;
                 self.gates.push(Gate { top, bottom, left, right });
             }
         };
         let band = |v: u32| self.at.bands[self.layers.verts[v as usize].rank as usize];
-        gate(top, start.1, band(top).1);
+        let [first, last] = self.slots[e];
+        gate(top, start.1, band(top).1, first, CLEAR);
         for &v in &path[1..path.len() - 1] {
-            gate(v, band(v).0, band(v).1);
+            gate(v, band(v).0, band(v).1, (i, n), fan(self.input, n));
         }
-        gate(bottom, band(bottom).0, end.1);
+        gate(bottom, band(bottom).0, end.1, last, CLEAR);
 
         if self.out.is_empty() {
             self.out.push(start);
@@ -241,7 +272,7 @@ impl Router<'_> {
     }
 
     /// An edge between neighbours on one layer, or over the top of what is between them.
-    fn beside(&mut self, e: usize, path: &[u32], (i, n): (usize, usize), label: Option<Pt>) {
+    fn beside(&mut self, e: usize, path: &[u32], (i, n): Slot, label: Option<Pt>) {
         let edge = &self.input.edges[e];
         let (a, b) = (self.port(path[0], &edge.tail_port), self.port(path[1], &edge.head_port));
         let (u, v) = (path[0] as usize, path[1] as usize);
@@ -363,10 +394,10 @@ impl Router<'_> {
         }
         let mut dirs = vec![enter.unwrap_or(first)];
         dirs.extend(knots.windows(3).map(|k| {
-            // Weighted harmonic mean: keeps x monotone between knots (Fritsch and Butland).
+            // The steeper side stays straight and the flatter one turns, in the gap between
+            // layers. This keeps x monotone, and edges that meet at a node from crossing.
             let (s, t) = (slope(k[0], k[1]), slope(k[1], k[2]));
-            let (h, i) = (k[1].1 - k[0].1, k[2].1 - k[1].1);
-            if s * t <= 0.0 { 0.0 } else { 3.0 * (h + i) / ((2.0 * i + h) / s + (i + 2.0 * h) / t) }
+            if s * t <= 0.0 { 0.0 } else { s.abs().min(t.abs()).copysign(s) }
         }));
         dirs.push(exit.unwrap_or(last));
         let ends: Vec<(Pt, f64)> = knots.iter().copied().zip(dirs).collect();
