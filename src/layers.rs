@@ -86,7 +86,9 @@ pub fn build(input: &Input, rank: &[i64]) -> Layers {
         let ((a, b), ports) = down(e, rank);
         let (from, to) = (out.verts[a as usize].rank, out.verts[b as usize].rank);
         if a == b {
-            out.verts[a as usize].right += input.nodesep + e.label.map_or(0.0, |l| l.0);
+            let v = &mut out.verts[a as usize];
+            let side = if e.loops_left() { &mut v.left } else { &mut v.right };
+            *side += input.nodesep + e.label.map_or(0.0, |l| l.0);
             out.paths[i as usize] = vec![a];
             continue;
         }

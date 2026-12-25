@@ -29,6 +29,12 @@ pub struct Port {
     pub side: Option<Pt>,
 }
 
+impl Port {
+    pub fn faces_left(&self) -> bool {
+        self.side.is_some_and(|d| d.0 < -0.1)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EdgeIn {
     pub tail: usize,
@@ -40,6 +46,13 @@ pub struct EdgeIn {
     pub tail_port: Port,
     pub head_port: Port,
     pub label: Option<(f64, f64)>,
+}
+
+impl EdgeIn {
+    /// Whether a self-loop goes on the left of its node.
+    pub fn loops_left(&self) -> bool {
+        [&self.tail_port, &self.head_port].iter().all(|p| p.faces_left())
+    }
 }
 
 #[derive(Clone, Debug)]

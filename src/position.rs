@@ -101,7 +101,11 @@ fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<f64>, Vec<Span>, Ve
         }
     }
     let (mut above, mut below) = (half.clone(), half.clone());
-    for c in (0..ends.len()).rev().filter(|&c| ends[c][0].0 > i64::MIN).collect::<Vec<_>>() {
+    for c in (0..ends.len()).rev() {
+        // Children come later, so by now they have raised this one.
+        if ends[c][0].0 == i64::MIN {
+            continue;
+        }
         let [_, top, _, bottom] = input.clusters[c].pad;
         ends[c][0].1 += top;
         ends[c][1].1 += bottom;
@@ -366,6 +370,11 @@ impl<T: Copy + Default> Lists<T> {
     }
 }
 
+/// Absurd sizes must not overflow sums of places: the solver would never satisfy them.
+fn whole(len: f64) -> i64 {
+    len.clamp(-1e8, 1e8) as i64
+}
+
 /// All terms of the x problem, hard ones first, and the least place of each variable in its row.
 /// The terms are about places relative to that, so all a row has to do is to stay in order.
 fn constraints(
@@ -379,7 +388,7 @@ fn constraints(
     let right = |c: u32| left(c) + 1;
     let mut arcs = Vec::with_capacity(verts.len() + layers.links.len());
     let mut apart = |u: u32, v: u32, len: f64| {
-        let len = len.ceil() as i64;
+        let len = whole(len.ceil());
         arcs.push(Arc { u, v, len, over: 0, under: HARD });
         len
     };
@@ -428,12 +437,12 @@ fn constraints(
         }
     }
     for (c, cluster) in input.clusters.iter().enumerate().filter(|c| seen[c.0]) {
-        let len = cluster.min_width.max(cluster.pad[0] + cluster.pad[2]).ceil() as i64;
+        let len = whole(cluster.min_width.max(cluster.pad[0] + cluster.pad[2]).ceil());
         let (u, v) = (left(c as u32), right(c as u32));
         arcs.push(Arc { u, v, len, over: CLUSTER_WEIGHT, under: HARD });
     }
     let mut pull = |u: u32, v: u32, len: f64, over: i64, under: i64| {
-        arcs.push(Arc { u, v, len: len.round() as i64, over, under });
+        arcs.push(Arc { u, v, len: whole(len.round()), over, under });
     };
     for (edge, path) in input.edges.iter().zip(&layers.paths) {
         if let &[a, b] = &path[..]
@@ -743,6 +752,17 @@ pub mod tests {
     /// A random graph with clusters, labels, ports, flat edges, loops and parallel edges, laid out.
     /// Every third the way large graphs are.
     pub fn random(seed: u64) -> (Input, Layers, Coords) {
+        random_with(seed, 18.0, 36.0)
+    }
+
+    pub fn place_ranked(input: &Input, rank: &[i64]) -> (Layers, Coords) {
+        let mut layers = build(input, rank);
+        order(input, &mut layers);
+        let at = place(input, &layers);
+        (layers, at)
+    }
+
+    pub fn random_with(seed: u64, nodesep: f64, ranksep: f64) -> (Input, Layers, Coords) {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut below = |n: usize| {
             state ^= state << 13;
@@ -752,26 +772,31 @@ pub mod tests {
         };
         let n = 2 + below(40);
         let clusters = below(4);
-        let port = |below: &mut dyn FnMut(usize) -> usize| match below(12) {
-            0 => Port { at: (0.0, 5.0), side: Some((0.0, 1.0)) },
-            1 => Port { at: (0.0, -5.0), side: Some((0.0, -1.0)) },
-            2 => Port { at: (5.0, 0.0), side: Some((1.0, 0.0)) },
-            3 => Port { at: (-5.0, 0.0), side: Some((-1.0, 0.0)) },
-            _ => Port::default(),
+        let nodes: Vec<_> = (0..n).map(|_| (below(90) as f64, below(70) as f64)).collect();
+        let sides = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)];
+        let port = |node: usize, pick: usize| match sides.get(pick) {
+            Some(&s) => {
+                let at = (s.0 * nodes[node].0 / 2.0, s.1 * nodes[node].1 / 2.0);
+                Port { at, side: Some(s) }
+            }
+            None => Port::default(),
         };
-        let edges = (0..below(3 * n)).map(|_| EdgeIn {
-            tail: below(n),
-            head: below(n),
-            weight: 1,
-            minlen: 1,
-            constraint: true,
-            tail_port: port(&mut below),
-            head_port: port(&mut below),
-            label: (below(6) == 0).then_some((30.0, 12.0)),
+        let edges = (0..below(3 * n)).map(|_| {
+            let (tail, head) = (below(n), below(n));
+            EdgeIn {
+                tail,
+                head,
+                weight: 1,
+                minlen: 1,
+                constraint: true,
+                tail_port: port(tail, below(12)),
+                head_port: port(head, below(12)),
+                label: (below(6) == 0).then_some((30.0, 12.0)),
+            }
         });
         let edges = edges.collect();
         let input = Input {
-            nodes: (0..n).map(|_| (below(90) as f64, below(70) as f64)).collect(),
+            nodes,
             round: (0..n).map(|_| below(2) == 0).collect(),
             cluster_of: (0..n).map(|_| below(clusters + 1).checked_sub(1)).collect(),
             edges,
@@ -782,8 +807,8 @@ pub mod tests {
                     min_width: 40.0,
                 })
                 .collect(),
-            nodesep: 18.0,
-            ranksep: 36.0,
+            nodesep,
+            ranksep,
             ..Default::default()
         };
         let ranks = 1 + below(8);
@@ -796,6 +821,40 @@ pub mod tests {
             _ => place(&input, &layers),
         };
         (input, layers, at)
+    }
+
+    #[test]
+    fn absurd_sizes_end() {
+        let nodes = vec![(1e300, 36.0), (1e300, f64::INFINITY), (f64::INFINITY, 1e300)];
+        let edge = |head| EdgeIn {
+            tail: 0,
+            head,
+            weight: 1,
+            minlen: 1,
+            constraint: true,
+            tail_port: Port::default(),
+            head_port: Port::default(),
+            label: None,
+        };
+        let input = Input { nodes, edges: vec![edge(1), edge(2)], ..Default::default() };
+        let (layers, at) = place_ranked(&input, &[0, 1, 1]);
+        assert_eq!(crate::route::route(&input, &layers, &at).0.len(), 2);
+    }
+
+    #[test]
+    fn clusters_make_room_for_clusters() {
+        let cluster = |parent| ClusterIn { parent, pad: [8.0, 20.0, 8.0, 8.0], min_width: 0.0 };
+        let input = Input {
+            nodes: vec![(54.0, 36.0)],
+            cluster_of: vec![Some(2)],
+            clusters: vec![cluster(None), cluster(Some(0)), cluster(Some(1))],
+            ..Default::default()
+        };
+        let (_, at) = place_ranked(&input, &[0]);
+        for pair in at.clusters.windows(2) {
+            let [(a, b), (c, d)] = pair else { unreachable!() };
+            assert_eq!((c.0 - a.0, c.1 - a.1, b.0 - d.0, b.1 - d.1), (8.0, 20.0, 8.0, 8.0));
+        }
     }
 
     #[test]
