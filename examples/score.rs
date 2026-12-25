@@ -71,7 +71,13 @@ fn parse(text: &str) -> Drawing {
     let mut d = Drawing::default();
     let mut ids = HashMap::new();
     let mut rest = text;
-    let num = |s: &mut &str| word(s).and_then(|w| w.parse().ok()).unwrap_or(0.0);
+    // Graphviz prints five significant digits, a visible error in wide drawings. Rounding every
+    // file that way gives no tool credit for printing more.
+    let num = |s: &mut &str| {
+        let x: f64 = word(s).and_then(|w| w.parse().ok()).unwrap_or(0.0);
+        let unit = 10f64.powf(x.abs().max(1e-9).log10().floor() - 4.0);
+        (x / unit).round() * unit
+    };
     while !rest.is_empty() {
         match word(&mut rest) {
             Some("node") => {
@@ -467,7 +473,7 @@ node e 1 2 0.5 0.5 e solid box black lightgrey
 node f 3.2 1 0.5 0.5 f solid box black lightgrey
 edge "a \"1\"":p:s d 4 1 3 1.5 2.5 2.5 1.5 3 1 "a label" 2 2 solid black
 edge b "c c":"q r" 4 3 3 2.5 2.5 1.5 1.5 1 1 solid black
-edge "a \"1\"" "c c" 4 1 3 1 2.5 1 1.5 1 1 solid black
+edge "a \"1\"" "c c" 4 1 3 1 2.5000004 1 1.5 0.9999999 1 solid black
 edge d b 7 3 1 3 1.2 3 1.5 3 2 3 2.5 3 2.6 3 3 solid black
 stop
 "#;
