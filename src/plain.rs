@@ -1,9 +1,8 @@
 //! The `plain` and `dot` output formats. Both count y upwards.
 use crate::{
-    draw::{Num, edge},
+    draw::{Drawing, Num},
     parse::{Attrs, Graph, K, List, Val, bare},
-    scene::Scene,
-    types::{Layout, Pt},
+    types::Pt,
 };
 use std::{borrow::Cow, fmt::Write};
 
@@ -23,11 +22,13 @@ fn value<'a>(v: &'a Val) -> Cow<'a, str> {
 }
 
 /// Inches, in the documented field order.
-pub fn plain(s: &Scene, l: &Layout, out: &mut String) {
+pub fn plain(d: &Drawing, out: &mut String) {
+    let (s, l) = (d.scene, &d.layout);
+    let [left, top, right, bottom] = d.area;
     let pair = |(x, y): Pt| format!("{} {}", n(x / 72.0), n(y / 72.0));
-    let point = |p: Pt| pair((p.0, l.size.1 - p.1));
+    let point = |p: Pt| pair((p.0 - left, bottom - p.1));
     let word = |a: &Attrs, k, default| id(a.get(k).unwrap_or(default)).into_owned();
-    let _ = writeln!(out, "graph 1 {}", pair(l.size));
+    let _ = writeln!(out, "graph 1 {}", pair((right - left, bottom - top)));
     for (i, node) in s.g.nodes.iter().enumerate() {
         let a = Attrs::new(&node.attrs);
         let label = a.val(K::label).filter(|v| v.text != "\\N");
@@ -47,9 +48,9 @@ pub fn plain(s: &Scene, l: &Layout, out: &mut String) {
     for (i, e) in s.g.edges.iter().enumerate() {
         let a = Attrs::new(&e.attrs);
         let [tail, head] = [e.tail, e.head].map(|n| id(&s.g.nodes[n as usize].name));
-        let points = edge(s, l, i, &a).map_or(vec![], |d| d.points);
+        let points = d.edges[i].as_ref().map_or(&[][..], |d| &d.points);
         let _ = write!(out, "edge {tail} {head} {}", points.len());
-        for p in points {
+        for &p in points {
             let _ = write!(out, " {}", point(p));
         }
         if let (Some(p), Some(v)) = (l.labels[i], a.val(K::label)) {
@@ -62,13 +63,14 @@ pub fn plain(s: &Scene, l: &Layout, out: &mut String) {
 }
 
 /// DOT again, with positions added.
-pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
-    let g = s.g;
-    let point = |p: Pt| format!("{},{}", n(p.0), n(l.size.1 - p.1));
+pub fn dot(d: &Drawing, out: &mut String) {
+    let (s, l, g) = (d.scene, &d.layout, d.scene.g);
+    let [left, top, right, bottom] = d.area;
+    let point = |p: Pt| format!("{},{}", n(p.0 - left), n(bottom - p.1));
     let bb = |(p, q): (Pt, Pt)| ("bb", format!("{},{}", point((p.0, q.1)), point((q.0, p.1))));
     out.push_str(if g.strict { "strict " } else { "" });
     let kind = if g.directed { "digraph" } else { "graph" };
-    open(out, g, 0, kind, &[bb(((0.0, 0.0), l.size))]);
+    open(out, g, 0, kind, &[bb(((left, top), (right, bottom)))]);
     for (i, node) in g.nodes.iter().enumerate() {
         let (w, h) = s.nodes[i].size;
         let [w, h] = [w, h].map(|x| n(x / 72.0).to_string());
@@ -102,9 +104,9 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
         let [tail, head] = [e.tail, e.head].map(|n| id(&g.nodes[n as usize].name));
         let _ = write!(out, "\t{tail} {} {head}", if g.directed { "->" } else { "--" });
         let mut new = vec![];
-        if let Some(d) = edge(s, l, i, &Attrs::new(&e.attrs)) {
+        if let Some(d) = &d.edges[i] {
             let mut pos = vec![];
-            let [tail, head] = d.ends.map(|e| e.0);
+            let [tail, head] = d.ends;
             if tail != d.points[0] {
                 pos.push(format!("s,{}", point(tail)));
             }
@@ -144,23 +146,23 @@ fn attrs(out: &mut String, g: &Graph, list: &List, new: &[(&str, String)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse::parse, scene::build};
+    use crate::{parse::parse, scene::build, types::Layout};
 
     #[test]
     fn formats() {
         let src = "digraph{rankdir=BT; subgraph cluster_x{a} a->\"b c\"[label=l style=bold]; \"b c\"[shape=box]}";
-        let graphs = parse(src, &[]).unwrap();
-        let s = build(&graphs[0]);
-        let mut l = Layout {
+        let g = parse(src, &[]).remove(0).unwrap();
+        let s = build(&g);
+        let l = Layout {
             nodes: vec![(27.0, 18.0), (27.0, 126.0)],
             edges: vec![vec![(27.0, 18.0), (27.0, 54.0), (27.0, 90.0), (27.0, 126.0)]],
             labels: vec![Some((36.0, 72.0))],
             clusters: vec![((0.0, 0.0), (54.0, 36.0))],
             size: (54.0, 144.0),
         };
-        s.finish(&mut l);
+        let d = s.finish(l);
         let mut out = String::new();
-        plain(&s, &l, &mut out);
+        plain(&d, &mut out);
         let want = "graph 1 0.75 2\n\
             node a 0.375 0.25 0.75 0.5 a solid ellipse black lightgrey\n\
             node \"b c\" 0.375 1.75 0.75 0.5 \"b c\" solid box black lightgrey\n\
@@ -169,9 +171,9 @@ mod tests {
         assert_eq!(out, want);
 
         out.clear();
-        dot(&s, &l, &mut out);
+        dot(&d, &mut out);
         assert!(out.contains("e,27,108 27,36"), "{out}");
         assert!(out.contains("bb=\"0,0,54,36\""), "{out}");
-        assert_eq!(parse(&out, &[]).unwrap()[0].nodes.len(), 2);
+        assert_eq!(parse(&out, &[])[0].as_ref().unwrap().nodes.len(), 2);
     }
 }

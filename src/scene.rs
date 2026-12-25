@@ -1,5 +1,6 @@
 //! Turns a parsed graph into layout input, and a layout into output coordinates.
 use crate::{
+    draw::Drawing,
     html::Html,
     parse::{Attrs, Edge, Graph, K, Node, Val},
     shape::{Field, Form, Rect, Shape},
@@ -23,7 +24,7 @@ impl<'g> Label<'g> {
         if !v.html {
             return Some(Label::Text(Text::new(&v.text, Font::new(a), names)));
         }
-        let mut h = Html::new(&v.text, Font::new(a));
+        let mut h = Html::new(&v.text, Font::new(a), names);
         h.place(centred(h.size()));
         Some(Label::Html(h))
     }
@@ -154,7 +155,7 @@ fn node<'g>(g: &'g Graph<'g>, n: &'g Node<'g>, dir: Dir) -> NodeArt<'g> {
             return NodeArt { shape, label: Some(Label::Record(f)), size };
         }
     }
-    let label = Label::new(val, &a, &names);
+    let label = Label::new(val, &a, &names).filter(|_| a.get(K::shape) != Some("point"));
     let size = shape.size(&a, label.as_ref().map_or((0.0, 0.0), Label::size));
     NodeArt { shape, label, size }
 }
@@ -253,26 +254,14 @@ fn add_subgraphs<'g>(
     clusters
 }
 
-impl Scene<'_> {
-    /// Moves a layout to output coordinates (y down, origin at the top left) and makes room for
-    /// the graph label.
-    pub fn finish(&self, l: &mut Layout) {
-        let root = Attrs::new(&self.g.subs[0].attrs);
+impl<'g> Scene<'g> {
+    /// Moves a layout to output coordinates (y down, origin at the top left) and draws the edges.
+    pub fn finish(&'g self, mut l: Layout) -> Drawing<'g> {
         let depth = l.size.1;
-        l.size = self.dir.swap(l.size);
-        let mut shift = (0.0, 0.0);
-        if let Some(t) = &self.label {
-            shift.0 = ((t.size().0 + 16.0 - l.size.0) / 2.0).max(0.0);
-            l.size.0 += 2.0 * shift.0;
-            l.size.1 += t.size().1 + 8.0;
-            if root.get(K::labelloc) == Some("t") {
-                shift.1 = t.size().1 + 8.0;
-            }
-        }
         let out = |p: &mut Pt| {
-            let (x, y) = self.dir.swap((p.0, if self.dir.back { depth - p.1 } else { p.1 }));
-            *p = (x + shift.0, y + shift.1);
+            *p = self.dir.swap((p.0, if self.dir.back { depth - p.1 } else { p.1 }));
         };
+        l.size = self.dir.swap(l.size);
         l.nodes.iter_mut().for_each(out);
         l.edges.iter_mut().flatten().for_each(out);
         l.labels.iter_mut().flatten().for_each(out);
@@ -281,6 +270,7 @@ impl Scene<'_> {
             out(q);
             (*p, *q) = ((p.0.min(q.0), p.1.min(q.1)), (p.0.max(q.0), p.1.max(q.1)));
         }
+        Drawing::new(self, l)
     }
 }
 

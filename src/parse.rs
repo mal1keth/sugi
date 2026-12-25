@@ -178,12 +178,9 @@ impl<'a> Lexer<'a> {
     fn skip(&mut self) -> Result<(), String> {
         loop {
             let rest = &self.src[self.pos..];
-            let line_start = self.src[..self.pos].ends_with('\n') || self.pos == 0;
-            let line = || rest.find('\n').unwrap_or(rest.len());
             self.pos += match rest.as_bytes() {
                 [b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | 0, ..] => 1,
-                [b'#', ..] if line_start => line(),
-                [b'/', b'/', ..] => line(),
+                [b'#', ..] | [b'/', b'/', ..] => rest.find('\n').unwrap_or(rest.len()),
                 [b'/', b'*', ..] => match rest[2..].find("*/") {
                     Some(n) => n + 4,
                     None => {
@@ -345,25 +342,43 @@ struct Parser<'a> {
     members: HashSet<(u32, u32), BuildHasherDefault<Fx>>,
     /// Edges of a strict graph.
     pairs: Map<(u32, u32), u32>,
+    /// What the command line set, which beats the defaults of the whole graph.
+    fixed: Vec<(&'static str, u32)>,
 }
 
-/// Reads every graph in `src`, after adding the command line's `G`, `N` and `E` settings.
-pub fn parse<'a>(src: &'a str, cli: &[(&str, &'a str, &'a str)]) -> Result<Vec<Graph<'a>>, String> {
+/// Settings from the command line: "graph", "node" or "edge", then name and value.
+type Cli<'a> = [(&'static str, &'a str, &'a str)];
+
+/// Every graph in `src` up to the first error, which comes last.
+pub fn parse<'a>(src: &'a str, cli: &Cli<'a>) -> Vec<Result<Graph<'a>, String>> {
+    let mut out = vec![];
+    if let Err(e) = graphs(src, cli, &mut out) {
+        out.push(Err(e));
+    }
+    out
+}
+
+fn graphs<'a>(
+    src: &'a str,
+    cli: &Cli<'a>,
+    out: &mut Vec<Result<Graph<'a>, String>>,
+) -> Result<(), String> {
     let mut lex = Lexer { src: src.trim_start_matches('\u{feff}'), ..Lexer::default() };
     lex.next()?;
-    let mut out = vec![];
     while lex.tok != Tok::Eof {
         let mut p = Parser { lex, ..Parser::default() };
         p.graph(cli)?;
-        out.push(p.g);
+        out.push(Ok(p.g));
         lex = p.lex;
+        lex.next()?;
         while lex.eat(";")? {}
     }
-    Ok(out)
+    Ok(())
 }
 
 impl<'a> Parser<'a> {
-    fn graph(&mut self, cli: &[(&str, &'a str, &'a str)]) -> Result<(), String> {
+    /// Reads a graph up to its closing brace.
+    fn graph(&mut self, cli: &Cli<'a>) -> Result<(), String> {
         for k in KNOWN {
             self.key((*k).into());
         }
@@ -376,10 +391,13 @@ impl<'a> Parser<'a> {
         self.lex.expect("{")?;
         self.g.subs.push(Sub { name, parent: 0, attrs: List::default(), nodes: vec![] });
         let mut root = Scope::default();
+        let mut fixed = vec![];
         for &(kind, k, v) in cli {
             let key = self.key(k.into());
             self.set(&mut root, kind, vec![(key, Val::plain(v))]);
+            fixed.push((kind, key));
         }
+        self.fixed = fixed;
         self.body(root)
     }
 
@@ -393,10 +411,13 @@ impl<'a> Parser<'a> {
     }
 
     /// Changes the graph's own attributes, or the defaults for nodes or edges, from here on.
-    fn set(&mut self, s: &mut Scope<'a>, kind: &str, attrs: Settings<'a>) {
+    fn set(&mut self, s: &mut Scope<'a>, kind: &str, mut attrs: Settings<'a>) {
+        if s.sub == 0 {
+            attrs.retain(|a| !self.fixed.contains(&(kind, a.0)));
+        }
         let defaults = Rc::make_mut(match kind {
-            "graph" | "G" => &mut self.g.subs[s.sub as usize].attrs.defaults,
-            "node" | "N" => &mut s.node_defaults,
+            "graph" => &mut self.g.subs[s.sub as usize].attrs.defaults,
+            "node" => &mut s.node_defaults,
             _ => &mut s.edge_defaults,
         });
         for (k, v) in attrs {
@@ -413,8 +434,8 @@ impl<'a> Parser<'a> {
             let pending = !s.starts.is_empty();
             match self.lex.tok {
                 Tok::Is("}") if !pending => {
-                    self.lex.next()?;
                     let Some(up) = outer.pop() else { return Ok(()) };
+                    self.lex.next()?;
                     let sub = std::mem::replace(&mut s, up).sub;
                     s.starts.push(s.ends.len());
                     // Only edges read the members, so skip copying them otherwise.
@@ -513,6 +534,8 @@ impl<'a> Parser<'a> {
             let attrs = List { defaults: defaults.clone(), own: vec![] };
             self.g.edges.push(Edge { tail: t.0, head: h.0, attrs });
         }
+        // `a -- b` and `b -- a` are one edge if strict.
+        let (t, h) = if self.g.edges[at].tail == t.0 { (t, h) } else { (h, t) };
         let own = &mut self.g.edges[at].attrs.own;
         for (k, port) in [(K::tailport, &t.1), (K::headport, &h.1)] {
             own.extend(port.iter().map(|p| (k as u32, Val::plain(p.clone()))));
@@ -581,7 +604,7 @@ mod tests {
     use super::*;
 
     fn one(src: &str) -> Graph<'_> {
-        parse(src, &[]).unwrap().pop().unwrap()
+        parse(src, &[]).pop().unwrap().unwrap()
     }
     fn edges(g: &Graph) -> Vec<String> {
         let name = |n: u32| &g.nodes[n as usize].name;
@@ -627,12 +650,35 @@ mod tests {
             ("graph {\n \"a\n }", "line 2: unterminated string near '\"a'"),
             ("x", "line 1: expected 'graph' or 'digraph' near 'x'"),
         ] {
-            assert_eq!(parse(src, &[]).err().as_deref(), Some(want));
+            let error = parse(src, &[]).pop().unwrap().err();
+            assert_eq!(error.as_deref(), Some(want));
         }
-        assert!(parse(&("digraph {".to_string() + &"{".repeat(200_000)), &[]).is_err());
+        let fails = |src: &str| parse(src, &[]).iter().any(Result::is_err);
+        assert!(fails(&("digraph {".to_string() + &"{".repeat(200_000))));
         let src = r#"strict graph g { a:b:c -- {d; e} [f="\"" + "h"] /* i */ <j> }"#;
         for i in 0..src.len() {
-            assert!(parse(&src[..i], &[]).is_err() || i == 0);
+            assert!(fails(&src[..i]) || i == 0);
         }
+        // Graphs before the error are kept.
+        assert!(parse("graph {} graph { x", &[])[0].is_ok());
+    }
+
+    #[test]
+    fn command_line_beats_defaults() {
+        let src = "digraph { rankdir=TB # comment
+            node [shape=box]; a; b [shape=oval]; subgraph { node [shape=star]; c } }";
+        let cli =
+            [("graph", "rankdir", "BT"), ("graph", "rankdir", "LR"), ("node", "shape", "egg")];
+        let g = parse(src, &cli).remove(0).unwrap();
+        assert_eq!(Attrs::new(&g.subs[0].attrs).get(K::rankdir), Some("LR"));
+        let shape = |n: &Node| Attrs::new(&n.attrs).get(K::shape).unwrap().to_string();
+        assert_eq!(g.nodes.iter().map(shape).collect::<Vec<_>>(), ["egg", "oval", "star"]);
+    }
+
+    #[test]
+    fn strict_edges_keep_their_ports() {
+        let g = one("strict graph { a -- b; b:n -- a:s }");
+        let ends = Attrs::new(&g.edges[0].attrs);
+        assert_eq!((ends.get(K::tailport), ends.get(K::headport)), (Some("s"), Some("n")));
     }
 }

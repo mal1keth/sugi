@@ -33,8 +33,13 @@ Benchmarks: to be added.
 - Only layered layout; `-K` is ignored.
 - Only the three formats above. Convert the SVG for PNG or PDF.
 - Text is measured with built-in Times, Helvetica and Courier widths, whatever fonts are installed.
-- Ignored: `concentrate`, `ordering`, `group`, `newrank`, `clusterrank`, `samehead`, `sametail`,
-  `image`, `skew`, `distortion`, gradients (the first colour is used) and other HTML tags.
 - Shapes it does not know are drawn as boxes.
+
+## Not supported
+
+Node `xlabel`, parallel edges from colour lists, Brewer colours (drawn black), gradients (the first
+colour is used), `concentrate`, `ordering`, `group`, `newrank`, `clusterrank`, `samehead`,
+`sametail`, `rotate`, `landscape`, `dpi`, `image`, `skew`, `distortion`, less common HTML entities
+and other HTML tags.
 
 MIT licensed.

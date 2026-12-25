@@ -2,7 +2,7 @@
 use crate::{
     shape::Rect,
     svg,
-    text::{Font, Text},
+    text::{Font, Names, Text, expand},
     types::Pt,
 };
 
@@ -113,14 +113,15 @@ fn tag(s: &str) -> Option<(Tag<'_>, &str)> {
 }
 
 /// Parses until the end of the enclosing cell, or of `s`.
-fn content<'g>(s: &mut &'g str, mut font: Font<'g>, depth: u32) -> Html<'g> {
+fn content<'g>(s: &mut &'g str, mut font: Font<'g>, names: Names, depth: u32) -> Html<'g> {
     let mut outer_fonts = vec![];
     let mut lines = vec![];
     let mut runs: Vec<Text> = vec![];
     let mut table = None;
     while !s.is_empty() {
         let Some((t, rest)) = tag(s) else {
-            let end = s[1..].find('<').map_or(s.len(), |i| i + 1);
+            // A `<` that starts no tag is text.
+            let end = s.char_indices().skip(1).find(|c| c.1 == '<').map_or(s.len(), |c| c.0);
             let mut words = String::new();
             for c in s[..end].chars() {
                 let c = if c.is_whitespace() && c != '\u{a0}' { ' ' } else { c };
@@ -131,8 +132,9 @@ fn content<'g>(s: &mut &'g str, mut font: Font<'g>, depth: u32) -> Html<'g> {
             }
             *s = &s[end..];
             if !words.is_empty() {
-                // Backslashes are plain characters here; entities are not.
-                runs.push(Text::new(&words.replace('\\', "\\\\"), font, &[]));
+                // Besides names and `\\`, backslashes are plain characters here.
+                let words = expand(&words, names).replace("\\\\", "\\").replace('\\', "\\\\");
+                runs.push(Text::new(&words, font, &[]));
             }
             continue;
         };
@@ -141,7 +143,7 @@ fn content<'g>(s: &mut &'g str, mut font: Font<'g>, depth: u32) -> Html<'g> {
         }
         *s = rest;
         match &*t.name {
-            "table" if depth < 50 => table = Some(self::table(s, &t, font, depth + 1)),
+            "table" if depth < 50 => table = Some(self::table(s, &t, font, names, depth + 1)),
             "br" => {
                 if runs.is_empty() {
                     runs.push(Text::new("", font, &[]));
@@ -173,7 +175,7 @@ fn content<'g>(s: &mut &'g str, mut font: Font<'g>, depth: u32) -> Html<'g> {
 }
 
 /// Parses rows and cells up to and including `</table>`.
-fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<'g> {
+fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, names: Names, depth: u32) -> Table<'g> {
     let frame = t.frame("black", 1.0);
     let mut cells: Vec<Cell> = vec![];
     // First free row of each column, and the current row, both counted from 1.
@@ -201,7 +203,7 @@ fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<
                     down: (row - 1, rowspan),
                     inset: frame.border + padding,
                     align: (c.align("align"), c.align("valign")),
-                    content: content(s, font, depth),
+                    content: content(s, font, names, depth),
                     frame,
                 });
             }
@@ -237,8 +239,8 @@ fn line_size(runs: &[Text]) -> Pt {
 }
 
 impl<'g> Html<'g> {
-    pub fn new(mut s: &'g str, font: Font<'g>) -> Html<'g> {
-        content(&mut s, font, 0)
+    pub fn new(mut s: &'g str, font: Font<'g>, names: Names) -> Html<'g> {
+        content(&mut s, font, names, 0)
     }
 
     pub fn size(&self) -> Pt {
@@ -349,19 +351,20 @@ mod tests {
 
     #[test]
     fn spans_and_ports() {
-        let g = &parse("graph { fontname=Courier fontsize=10 }", &[]).unwrap()[0];
+        let g = parse("graph { fontname=Courier fontsize=10 }", &[]).remove(0).unwrap();
         let font = Font::new(&Attrs::new(&g.subs[0].attrs));
         let src = "<TABLE BORDER='0' CELLBORDER='1' CELLSPACING='0' CELLPADDING='1'>\
             <TR><TD ROWSPAN='2' PORT='a'>ab<BR/>c</TD><TD>&lt;</TD></TR><TR><TD PORT='b'><X>d</X></TD></TR></TABLE>";
-        let mut h = Html::new(src, font);
+        let mut h = Html::new(src, font, &[]);
         // Columns of 12 + 4 and 6 + 4, rows of 12 + 4.
         assert_eq!(h.size(), (26.0, 32.0));
         h.place([-13.0, -16.0, 13.0, 16.0]);
         assert_eq!(h.find("a"), Some([-13.0, -16.0, 3.0, 16.0]));
         assert_eq!(h.find("b"), Some([3.0, 0.0, 13.0, 16.0]));
-        let broken = ["<", "<table", "<table><tr><td", "</b>x<font a=", "<table></table>", "a<b>c"];
+        let broken =
+            ["<", "<table", "<table><tr><td", "</b>x<font a=", "<table></table>", "é<b>ü<é"];
         for src in broken {
-            let mut h = Html::new(src, font);
+            let mut h = Html::new(src, font, &[]);
             h.place([0.0; 4]);
             h.draw(&mut String::new(), (0.0, 0.0));
         }

@@ -1,11 +1,11 @@
 //! SVG output, with the group, class and title structure other dot tools expect.
 use crate::{
-    draw::{Num, edge},
+    draw::{Drawing, Num, title_at},
     parse::{Attrs, K},
-    scene::{Label, NodeArt, Scene, edge_names, edge_title, limit},
+    scene::{Label, NodeArt, edge_names, edge_title, limit},
     shape::{Field, Form, Mark, Rect},
     text::{Names, Text, plain},
-    types::{Layout, Pt},
+    types::Pt,
 };
 use std::{borrow::Cow, fmt::Write};
 
@@ -21,8 +21,9 @@ fn escape(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            // XML has no way to write these.
+            '\u{fffe}' | '\u{ffff}' => (),
             '\n' | '\t' | ' '.. => out.push(c),
-            // XML has no way to write other control characters.
             _ => (),
         }
     }
@@ -51,13 +52,55 @@ fn paint(out: &mut String, name: &str, color: &str) {
     } else if c.starts_with('#') {
         c.into()
     } else {
-        // SVG does not know the shades of X11 such as `red3`.
-        c.trim_end_matches(|x: char| x.is_ascii_digit()).into()
+        named(c)
     };
     let _ = write!(out, " {name}=\"{}\"", escape(&c));
     if let Some(a) = opacity {
         let _ = write!(out, " {name}-opacity=\"{:.3}\"", a as f64 / 255.0);
     }
+}
+
+/// The first of the four shades that X11 has of these colours, such as `red1`. SVG knows none.
+#[rustfmt::skip]
+const SHADES: [(&str, u32); 78] = [
+    ("antiquewhite", 0xffefdb), ("aquamarine", 0x7fffd4), ("azure", 0xf0ffff), ("bisque", 0xffe4c4),
+    ("blue", 0x0000ff), ("brown", 0xff4040), ("burlywood", 0xffd39b), ("cadetblue", 0x98f5ff),
+    ("chartreuse", 0x7fff00), ("chocolate", 0xff7f24), ("coral", 0xff7256), ("cornsilk", 0xfff8dc),
+    ("cyan", 0x00ffff), ("darkgoldenrod", 0xffb90f), ("darkolivegreen", 0xcaff70),
+    ("darkorange", 0xff7f00), ("darkorchid", 0xbf3eff), ("darkseagreen", 0xc1ffc1),
+    ("darkslategray", 0x97ffff), ("deeppink", 0xff1493), ("deepskyblue", 0x00bfff),
+    ("dodgerblue", 0x1e90ff), ("firebrick", 0xff3030), ("gold", 0xffd700), ("goldenrod", 0xffc125),
+    ("green", 0x00ff00), ("honeydew", 0xf0fff0), ("hotpink", 0xff6eb4), ("indianred", 0xff6a6a),
+    ("ivory", 0xfffff0), ("khaki", 0xfff68f), ("lavenderblush", 0xfff0f5),
+    ("lemonchiffon", 0xfffacd), ("lightblue", 0xbfefff), ("lightcyan", 0xe0ffff),
+    ("lightgoldenrod", 0xffec8b), ("lightpink", 0xffaeb9), ("lightsalmon", 0xffa07a),
+    ("lightskyblue", 0xb0e2ff), ("lightsteelblue", 0xcae1ff), ("lightyellow", 0xffffe0),
+    ("magenta", 0xff00ff), ("maroon", 0xff34b3), ("mediumorchid", 0xe066ff),
+    ("mediumpurple", 0xab82ff), ("mistyrose", 0xffe4e1), ("navajowhite", 0xffdead),
+    ("olivedrab", 0xc0ff3e), ("orange", 0xffa500), ("orangered", 0xff4500), ("orchid", 0xff83fa),
+    ("palegreen", 0x9aff9a), ("paleturquoise", 0xbbffff), ("palevioletred", 0xff82ab),
+    ("peachpuff", 0xffdab9), ("pink", 0xffb5c5), ("plum", 0xffbbff), ("purple", 0x9b30ff),
+    ("red", 0xff0000), ("rosybrown", 0xffc1c1), ("royalblue", 0x4876ff), ("salmon", 0xff8c69),
+    ("seagreen", 0x54ff9f), ("seashell", 0xfff5ee), ("sienna", 0xff8247), ("skyblue", 0x87ceff),
+    ("slateblue", 0x836fff), ("slategray", 0xc6e2ff), ("snow", 0xfffafa), ("springgreen", 0x00ff7f),
+    ("steelblue", 0x63b8ff), ("tan", 0xffa54f), ("thistle", 0xffe1ff), ("tomato", 0xff6347),
+    ("turquoise", 0x00f5ff), ("violetred", 0xff3e96), ("wheat", 0xffe7ba), ("yellow", 0xffff00),
+];
+
+fn named(c: &str) -> Cow<'_, str> {
+    let base = c.trim_end_matches(|x: char| x.is_ascii_digit());
+    let light = match &c[base.len()..] {
+        // The number of an unknown colour scheme.
+        _ if base.is_empty() => return "black".into(),
+        "1" => 1.0,
+        "2" => 0.932,
+        "3" => 0.804,
+        "4" => 0.545,
+        _ => return base.into(),
+    };
+    let Some((_, first)) = SHADES.iter().find(|s| s.0 == base) else { return base.into() };
+    let rgb = [16, 8, 0].map(|bits| (f64::from(first >> bits & 255) * light).round() as u8);
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]).into()
 }
 
 fn hsv(h: f64, s: f64, v: f64) -> String {
@@ -192,18 +235,6 @@ fn draw_label(out: &mut String, l: &Label, at: Pt, half: f64, pen: &str) {
     }
 }
 
-/// The label at the top or bottom of a graph or cluster.
-fn title(out: &mut String, a: &Attrs, label: &Label, [l, t, r, b]: Rect, at_top: bool) {
-    let (w, h) = label.size();
-    let x = match a.get(K::labeljust) {
-        Some("l") => l + 8.0 + w / 2.0,
-        Some("r") => r - 8.0 - w / 2.0,
-        _ => (l + r) / 2.0,
-    };
-    let y = if at_top { t + (h + 8.0) / 2.0 } else { b - (h + 8.0) / 2.0 };
-    draw_label(out, label, (x, y), 0.0, "");
-}
-
 /// Draws an object, unless invisible, as a group with a title and perhaps a link around `body`.
 fn group(
     out: &mut String,
@@ -242,45 +273,49 @@ fn group(
     out.push_str(if link { "</a>\n</g>\n" } else { "</g>\n" });
 }
 
-pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
+pub fn draw(d: &Drawing, out: &mut String) {
+    let s = d.scene;
+    let [left, top, right, bottom] = d.area;
     let graph = &s.g.subs[0];
     let root = Attrs::new(&graph.attrs);
     let pad = root.num(K::pad).map_or(4.0, |p| p.clamp(0.0, 1e4) * 72.0);
-    let (w, h) = (l.size.0 + 2.0 * pad, l.size.1 + 2.0 * pad);
+    let (w, h) = (right - left + 2.0 * pad, bottom - top + 2.0 * pad);
     let scale = limit(&root).map_or(1.0, |(mw, mh, grow)| {
         let k = (mw / w).min(mh / h);
         if grow { k } else { k.min(1.0) }
     });
     let scaling = if scale == 1.0 { String::new() } else { format!("scale({scale:.6}) ") };
-    let [out_w, out_h, origin] = [w * scale, h * scale, pad].map(n);
+    let [out_w, out_h, x, y] = [w * scale, h * scale, pad - left, pad - top].map(n);
     let _ = write!(
         out,
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n\
          <svg width=\"{out_w}pt\" height=\"{out_h}pt\" viewBox=\"0 0 {out_w} {out_h}\" \
          xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">\n\
-         <g id=\"graph0\" class=\"graph\" transform=\"{scaling}translate({origin} {origin})\">\n"
+         <g id=\"graph0\" class=\"graph\" transform=\"{scaling}translate({x} {y})\">\n"
     );
     if !graph.name.is_empty() {
         let _ = writeln!(out, "<title>{}</title>", escape(&graph.name));
     }
     let mut pen = String::new();
     paint(&mut pen, "fill", root.get(K::bgcolor).unwrap_or("white"));
-    rect(out, &pen, [-pad, -pad, l.size.0 + pad, l.size.1 + pad], false);
+    rect(out, &pen, [left - pad, top - pad, right + pad, bottom + pad], false);
     if let Some(t) = &s.label {
-        title(out, &root, t, [0.0, 0.0, l.size.0, l.size.1], root.get(K::labelloc) == Some("t"));
+        let at = title_at(&root, t.size(), d.area, root.get(K::labelloc) == Some("t"));
+        draw_label(out, t, at, 0.0, "");
     }
-    (0..s.clusters.len()).for_each(|i| cluster(s, l, i, out));
-    (0..s.nodes.len()).for_each(|i| node(s, l, i, out));
-    (0..s.g.edges.len()).for_each(|i| draw_edge(s, l, i, out));
+    (0..s.clusters.len()).for_each(|i| cluster(d, i, out));
+    (0..s.nodes.len()).for_each(|i| node(d, i, out));
+    (0..s.g.edges.len()).for_each(|i| edge(d, i, out));
     out.push_str("</g>\n</svg>\n");
 }
 
-fn cluster(s: &Scene, l: &Layout, i: usize, out: &mut String) {
+fn cluster(d: &Drawing, i: usize, out: &mut String) {
+    let s = d.scene;
     let (sub, name) = &s.clusters[i];
     let sub = &s.g.subs[*sub];
     let a = Attrs::new(&sub.attrs);
     group(out, ("cluster", i), &sub.name, &a, &[('G', &sub.name)], |out, style| {
-        let ((x0, y0), (x1, y1)) = l.clusters[i];
+        let ((x0, y0), (x1, y1)) = d.layout.clusters[i];
         let (color, back) = (a.get(K::color), a.get(K::bgcolor));
         let fill = match style.filled {
             true => a.get(K::fillcolor).or(color).or(back).unwrap_or("lightgrey"),
@@ -292,13 +327,15 @@ fn cluster(s: &Scene, l: &Layout, i: usize, out: &mut String) {
         };
         rect(out, &style.pen(fill, stroke), [x0, y0, x1, y1], style.rounded);
         if let Some(t) = name {
-            title(out, &a, t, [x0, y0, x1, y1], a.get(K::labelloc) != Some("b"));
+            let at = title_at(&a, t.size(), [x0, y0, x1, y1], a.get(K::labelloc) != Some("b"));
+            draw_label(out, t, at, 0.0, "");
         }
     });
 }
 
-fn node(s: &Scene, l: &Layout, i: usize, out: &mut String) {
-    let (art, name, at) = (&s.nodes[i], &*s.g.nodes[i].name, l.nodes[i]);
+fn node(d: &Drawing, i: usize, out: &mut String) {
+    let s = d.scene;
+    let (art, name, at) = (&s.nodes[i], &*s.g.nodes[i].name, d.layout.nodes[i]);
     let a = Attrs::new(&s.g.nodes[i].attrs);
     group(out, ("node", i), name, &a, &[('N', name), ('G', &s.g.subs[0].name)], |out, style| {
         let color = a.get(K::color);
@@ -311,7 +348,7 @@ fn node(s: &Scene, l: &Layout, i: usize, out: &mut String) {
             false => "",
         };
         outline(out, art, at, style, fill, stroke);
-        if let (Some(l), false) = (&art.label, point) {
+        if let Some(l) = &art.label {
             let half = match art.shape.form {
                 Form::Ellipse | Form::Poly(..) => 0.0,
                 _ => art.size.0 / 2.0 - 8.0,
@@ -376,44 +413,39 @@ fn record(out: &mut String, f: &Field, c: Pt, pen: &str) {
     }
 }
 
-fn draw_edge(s: &Scene, l: &Layout, i: usize, out: &mut String) {
-    let e = &s.g.edges[i];
+fn edge(d: &Drawing, i: usize, out: &mut String) {
+    let (s, e) = (d.scene, &d.scene.g.edges[i]);
     let a = Attrs::new(&e.attrs);
     let name = edge_title(s.g, e);
-    let names = &edge_names(s.g, e, &name);
-    group(out, ("edge", i), &name, &a, names, |out, style| {
+    // Unlike the name, the title has the last part of each port.
+    let end = |node: u32, port| {
+        let port = a.get(port).and_then(|p| p.rsplit(':').next());
+        s.g.nodes[node as usize].name.to_string() + &port.map_or(String::new(), |p| format!(":{p}"))
+    };
+    let op = if s.g.directed { "->" } else { "--" };
+    let title = end(e.tail, K::tailport) + op + &end(e.head, K::headport);
+    group(out, ("edge", i), &title, &a, &edge_names(s.g, e, &name), |out, style| {
         let color = a.get(K::color).unwrap_or("black");
-        if let Some(d) = edge(s, l, i, &a) {
+        if let Some(d) = &d.edges[i] {
             let (x, y) = d.points[0];
             let _ = write!(out, "<path{} d=\"M{},{}C", style.pen("", color), n(x), n(y));
             points(out, d.points[1..].iter().copied());
             out.pop();
             out.push_str("\"/>\n");
             let fill = a.get(K::fillcolor).unwrap_or(color);
-            for m in d.marks {
+            for m in &d.marks {
                 let pen = |filled| pen(if filled { fill } else { "" }, color, style.width, "");
                 match m {
-                    Mark::Poly(p, filled) => poly(out, "polygon", &pen(filled), p),
-                    Mark::Line(a, b) => line(out, &pen(false), a, b),
-                    Mark::Dot(c, r, filled) => ellipse(out, &pen(filled), c, r, r),
+                    Mark::Poly(p, filled) => poly(out, "polygon", &pen(*filled), p.iter().copied()),
+                    Mark::Line(a, b) => line(out, &pen(false), *a, *b),
+                    Mark::Dot(c, r, filled) => ellipse(out, &pen(*filled), *c, *r, *r),
                 }
             }
-            // Labels sit right of the ends, a little way back along the edge, and left of the middle.
-            let [tail, head] = d.ends.map(|(tip, back)| {
-                let (dx, dy) = (back.0 - tip.0, back.1 - tip.1);
-                let k = 10.0 / dx.hypot(dy).max(1e-9);
-                (tip.0 + dx * k, tip.1 + dy * k)
-            });
-            let middle = d.points[d.points.len() / 6 * 3];
-            for (key, (x, y), side) in
-                [(K::taillabel, tail, 1.0), (K::headlabel, head, 1.0), (K::xlabel, middle, -1.0)]
-            {
-                if let Some(t) = a.val(key).and_then(|v| Label::new(v, &a, names)) {
-                    draw_label(out, &t, (x + side * (t.size().0 / 2.0 + 4.0), y), 0.0, "");
-                }
+            for (t, at) in &d.labels {
+                draw_label(out, t, *at, 0.0, "");
             }
         }
-        if let (Some(t), Some(p)) = (&s.edge_labels[i], l.labels[i]) {
+        if let (Some(t), Some(p)) = (&s.edge_labels[i], d.layout.labels[i]) {
             draw_label(out, t, p, 0.0, "");
         }
     });
@@ -431,7 +463,9 @@ mod tests {
             ("#11223380:red", " fill=\"#112233\" fill-opacity=\"0.502\""),
             ("0.5 1.0 1.0", " fill=\"#00ffff\""),
             ("gray50", " fill=\"#7f7f7f\""),
-            ("/x11/red3", " fill=\"red\""),
+            ("/x11/red3", " fill=\"#cd0000\""),
+            ("maroon1", " fill=\"#ff34b3\""),
+            ("/blues9/3", " fill=\"black\""),
         ] {
             let mut out = String::new();
             paint(&mut out, "fill", color);

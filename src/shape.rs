@@ -172,7 +172,7 @@ fn bisect(mut yes: f64, mut no: f64, f: impl Fn(f64) -> bool) -> f64 {
 }
 
 /// Splits a cubic at `t`: the control points of the first part, whose last is the point there.
-fn split(c: &[Pt], t: f64) -> [Pt; 4] {
+pub fn split(c: &[Pt], t: f64) -> [Pt; 4] {
     let mix = |a: Pt, b: Pt| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
     let (a, b, d) = (mix(c[0], c[1]), mix(c[1], c[2]), mix(c[2], c[3]));
     let (e, f) = (mix(a, b), mix(b, d));
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn records() {
         let src = "graph { a [margin=0 fontname=Courier fontsize=10] }";
-        let g = &parse(src, &[]).unwrap()[0];
+        let g = parse(src, &[]).remove(0).unwrap();
         let a = Attrs::new(&g.nodes[0].attrs);
         let field = |s| Field::parse(s, &a, &[], true);
         let mut f = field(r"<a>x\|y | {<b> 1|{2|<c>\{}}").unwrap();

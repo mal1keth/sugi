@@ -16,7 +16,7 @@ struct Options<'a> {
     /// `-O`: name outputs after inputs.
     auto: bool,
     verbose: bool,
-    attrs: Vec<(&'a str, &'a str, &'a str)>,
+    attrs: Vec<(&'static str, &'a str, &'a str)>,
     files: Vec<&'a str>,
 }
 
@@ -48,13 +48,18 @@ fn options(args: &[String]) -> Result<Options<'_>, String> {
             "T" => o.format = rest.split(':').next().unwrap_or(""),
             "o" => o.output = Some(rest),
             "G" | "N" | "E" => {
+                let kind = match letter {
+                    "G" => "graph",
+                    "N" => "node",
+                    _ => "edge",
+                };
                 let (key, value) = rest.split_once('=').unwrap_or((rest, "true"));
-                o.attrs.push((letter, key, value));
+                o.attrs.push((kind, key, value));
             }
             "O" => o.auto = true,
             "v" => o.verbose = true,
             "K" | "q" => (),
-            "V" => {
+            _ if letter == "V" || arg == "--version" => {
                 eprintln!("dot version {}", env!("CARGO_PKG_VERSION"));
                 exit(0);
             }
@@ -77,43 +82,51 @@ fn options(args: &[String]) -> Result<Options<'_>, String> {
 fn run(o: &Options) -> Result<(), String> {
     let write = |path: &str, text| std::fs::write(path, text).map_err(|e| format!("{path}: {e}"));
     let mut out = String::new();
+    // What was drawn before an error is still written.
+    let mut result = Ok(());
     for &file in &o.files {
-        let mut bytes = vec![];
-        let (name, read) = match file {
-            "-" => ("<stdin>", stdin().read_to_end(&mut bytes).map(|_| bytes)),
-            _ => (file, std::fs::read(file)),
-        };
-        let bytes = read.map_err(|e| format!("{name}: {e}"))?;
-        // Files that are not UTF-8 are taken to be Latin-1, whose bytes are code points.
-        let src = String::from_utf8(bytes)
-            .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
-        render(&src, o, &mut out).map_err(|e| format!("{name}: {e}"))?;
-        if o.auto && file != "-" {
+        result = draw(file, o, &mut out);
+        if o.auto && file != "-" && !out.is_empty() {
             write(&format!("{file}.{}", o.format), std::mem::take(&mut out))?;
+        }
+        if result.is_err() {
+            break;
         }
     }
     match o.output {
-        Some(path) => write(path, out),
-        None => stdout().write_all(out.as_bytes()).map_err(|e| e.to_string()),
+        _ if out.is_empty() && result.is_err() => (),
+        Some(path) => write(path, out)?,
+        None => stdout().write_all(out.as_bytes()).map_err(|e| e.to_string())?,
     }
+    result
 }
 
-fn render(src: &str, o: &Options, out: &mut String) -> Result<(), String> {
+fn draw(file: &str, o: &Options, out: &mut String) -> Result<(), String> {
+    let mut bytes = vec![];
+    let (name, read) = match file {
+        "-" => ("<stdin>", stdin().read_to_end(&mut bytes).map(|_| bytes)),
+        _ => (file, std::fs::read(file)),
+    };
+    let bytes = read.map_err(|e| format!("{name}: {e}"))?;
+    // Files that are not UTF-8 are taken to be Latin-1, whose bytes are code points.
+    let src = String::from_utf8(bytes)
+        .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
     let mut laps = Laps { on: o.verbose, last: Instant::now() };
-    let graphs = parse::parse(src, &o.attrs)?;
+    let graphs = parse::parse(&src, &o.attrs);
     laps.end("parse");
     for g in &graphs {
+        let g = g.as_ref().map_err(|e| format!("{name}: {e}"))?;
         let scene = scene::build(g);
         if o.verbose {
             eprintln!("nodes {} edges {}", g.nodes.len(), g.edges.len());
         }
         laps.end("size");
-        let mut l = layout(&scene.input, &mut laps);
-        scene.finish(&mut l);
+        let layout = layout(&scene.input, &mut laps);
+        let drawing = scene.finish(layout);
         match o.format {
-            "plain" => plain::plain(&scene, &l, out),
-            "dot" => plain::dot(&scene, &l, out),
-            _ => svg::draw(&scene, &l, out),
+            "plain" => plain::plain(&drawing, out),
+            "dot" => plain::dot(&drawing, out),
+            _ => svg::draw(&drawing, out),
         }
         laps.end("draw");
     }

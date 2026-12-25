@@ -1,5 +1,6 @@
 //! Label text: escapes, entities and built-in font metrics.
 use crate::parse::{Attrs, K};
+use std::borrow::Cow;
 
 /// Advance widths of ASCII 32..=126 in 1/1000 em, from the public Adobe font metrics.
 type Widths = [u16; 95];
@@ -47,7 +48,7 @@ impl<'g> Font<'g> {
     pub fn new(a: &Attrs<'g>) -> Self {
         Font {
             name: a.get(K::fontname).unwrap_or("Times,serif"),
-            size: a.num(K::fontsize).unwrap_or(14.0).max(1.0),
+            size: a.num(K::fontsize).unwrap_or(14.0).clamp(1.0, 1e4),
             color: a.get(K::fontcolor).unwrap_or("black"),
             bold: false,
             italic: false,
@@ -108,18 +109,38 @@ pub struct Text<'g> {
 
 impl<'g> Text<'g> {
     pub fn new(label: &str, font: Font<'g>, names: Names) -> Self {
-        let lines = lines(label, names);
+        let lines = lines(&expand(label, names));
         let w = lines.iter().map(|l| font.width(&l.text)).fold(0.0, f64::max);
         let size = (w, lines.len() as f64 * font.height());
         Text { lines, font, size }
     }
 }
 
-/// What `\N`, `\G` and the like stand for; other letters stand for themselves.
+/// What `\N`, `\G` and the like stand for.
 pub type Names<'a> = &'a [(char, &'a str)];
 
-/// Splits a label at `\n`, `\l`, `\r` and newlines, and expands escapes and entities.
-pub fn lines(label: &str, names: Names) -> Vec<Line> {
+/// Puts in names. As they may hold escapes themselves, this comes before `lines`.
+pub fn expand<'a>(label: &'a str, names: Names<'a>) -> Cow<'a, str> {
+    let mut out = Cow::Borrowed("");
+    let mut rest = label;
+    while let Some(at) = rest.find('\\') {
+        let letter = rest[at + 1..].chars().next();
+        let end = at + 1 + letter.map_or(0, char::len_utf8);
+        match names.iter().find(|n| Some(n.0) == letter) {
+            Some((_, name)) => {
+                out += &rest[..at];
+                out += *name;
+            }
+            None => out += &rest[..end],
+        }
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// Splits a label at `\n`, `\l`, `\r` and newlines, and replaces entities. Other escaped letters
+/// stand for themselves.
+fn lines(label: &str) -> Vec<Line> {
     let mut out = vec![];
     let mut text = String::with_capacity(label.len());
     let mut rest = label;
@@ -130,14 +151,10 @@ pub fn lines(label: &str, names: Names) -> Vec<Line> {
         let mut end = None;
         match special {
             "\n" => end = Some('n'),
-            "\\" => {
-                let c = chars.next().unwrap_or('\\');
-                match names.iter().find(|n| n.0 == c) {
-                    Some((_, name)) => text.push_str(name),
-                    None if "nlr".contains(c) => end = Some(c),
-                    None => text.push(c),
-                }
-            }
+            "\\" => match chars.next() {
+                Some(c @ ('n' | 'l' | 'r')) => end = Some(c),
+                c => text.push(c.unwrap_or('\\')),
+            },
             "&" => {
                 let (c, len) = entity(after).unwrap_or(('&', 0));
                 text.push(c);
@@ -159,7 +176,7 @@ pub fn lines(label: &str, names: Names) -> Vec<Line> {
 
 /// Escapes expanded in an attribute that is not a label, such as a URL.
 pub fn plain(s: &str, names: Names) -> String {
-    let parts: Vec<_> = lines(s, names).into_iter().map(|l| l.text).collect();
+    let parts: Vec<_> = lines(&expand(s, names)).into_iter().map(|l| l.text).collect();
     parts.join("\n")
 }
 
@@ -193,11 +210,11 @@ mod tests {
 
     #[test]
     fn escapes() {
-        let names = &[('N', "me")];
-        let got = lines(r"\N&lt;x\\\l&#233;&bogus;\r&", names);
-        let want = [("me<x\\", 'l'), ("é&bogus;", 'r'), ("&", 'n')];
+        let names = &[('N', r"m\e\l\N")];
+        let got = lines(&expand(r"\N&lt;x\\\l&#233;&bogus;\r&\\N", names));
+        let want = [("me", 'l'), ("N<x\\", 'l'), ("é&bogus;", 'r'), ("&\\N", 'n')];
         assert_eq!(got, want.map(|(t, align)| Line { text: t.into(), align }));
-        assert_eq!(lines("", names).len(), 1);
-        assert_eq!(lines("a\\n", names).len(), 1);
+        assert_eq!(lines("").len(), 1);
+        assert_eq!(lines("a\\n").len(), 1);
     }
 }
