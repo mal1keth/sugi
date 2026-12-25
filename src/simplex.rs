@@ -38,10 +38,12 @@ struct Link {
     down: i64,
 }
 
+/// Nodes form a ring in preorder: a subtree is a node and the deeper ones that follow it.
 #[derive(Clone, Copy)]
 struct Node {
     x: i64,
     depth: u32,
+    next: u32,
 }
 
 struct Forest {
@@ -53,16 +55,12 @@ struct Forest {
     touching: Vec<u32>,
     nodes: Vec<Node>,
     links: Vec<Link>,
-    /// The child each node got last, maybe gone since.
-    recent: Vec<u32>,
+    /// Reverse of `next`.
+    prev: Vec<u32>,
     /// Names the tree of each node.
     tree: Vec<u32>,
-    /// Nodes in preorder: a subtree is a node and the deeper ones that follow it.
-    order: Vec<u32>,
-    /// Place of each node in `order`.
-    at: Vec<u32>,
-    /// The subtree that moved last.
-    moved: Vec<u32>,
+    /// Top and size of the subtree that moved last.
+    moved: (u32, usize),
 }
 
 /// Integer `x` minimising the total penalty, each connected component shifted to start at 0.
@@ -134,14 +132,19 @@ fn optimum(mut arcs: Vec<Arc>, x: Vec<i64>) -> Forest {
         arcs,
         first,
         touching,
-        nodes: x.into_iter().map(|x| Node { x, depth: 0 }).collect(),
-        at: (0..n as u32).collect(),
+        // One more node closes the ring.
+        nodes: x
+            .into_iter()
+            .chain([0])
+            .zip(1..)
+            .map(|(x, next)| Node { x, depth: 0, next })
+            .collect(),
         links: vec![Link { parent: NONE, arc: NONE, up: 0, down: 0 }; n],
-        recent: vec![0; n],
+        prev: (0..=n as u32).map(|v| v.checked_sub(1).unwrap_or(n as u32)).collect(),
         tree: (0..n as u32).collect(),
-        order: (0..n as u32).collect(),
-        moved: Vec::new(),
+        moved: (0, 0),
     };
+    t.nodes[n].next = 0;
     let mut from = 0;
     while from < t.arcs.len() {
         let (last, level) = block(&t.arcs[from]);
@@ -171,12 +174,13 @@ impl Forest {
         let block = (to - from).isqrt() / 4 + 10;
         let mut at = from;
         let mut clean = 0;
-        self.moved.clear();
+        self.moved.1 = 0;
         while clean < to - from {
             let (mut worst, mut enter) = (0, 0);
             // One pivot often calls for the next close by.
-            if self.moved.len() <= block {
-                for &v in &self.moved {
+            if self.moved.1 <= block {
+                let mut v = self.moved.0;
+                for _ in 0..self.moved.1 {
                     let all = self.first[v as usize] as usize..self.first[v as usize + 1] as usize;
                     for &i in self.touching[all].iter().take_while(|&&i| (i as usize) < to) {
                         let error = self.error(i as usize);
@@ -184,6 +188,7 @@ impl Forest {
                             (worst, enter) = (error, i as usize);
                         }
                     }
+                    v = self.nodes[v as usize].next;
                 }
             }
             // Else take the worst arc of the next few that hold any.
@@ -200,7 +205,7 @@ impl Forest {
                 }
                 clean += block;
             }
-            self.moved.clear();
+            self.moved.1 = 0;
             if worst > 0 {
                 self.pivot(enter);
                 clean = 0;
@@ -258,13 +263,12 @@ impl Forest {
             }
         }
         if let Some((cut, inner, outer)) = leave {
-            self.hang(inner, outer, enter, cut, outer == p);
+            self.hang(inner, outer, enter, cut);
         }
     }
 
     /// Cuts the subtree of `cut`, and hangs it from `outer` by its node `inner` and arc `enter`.
-    /// `within` says that `outer` is above `cut`.
-    fn hang(&mut self, inner: u32, outer: u32, enter: usize, cut: u32, within: bool) {
+    fn hang(&mut self, inner: u32, outer: u32, enter: usize, cut: u32) {
         let (a, f, slack) = (&self.arcs[enter], self.flow[enter], self.slack(enter));
         let (mut up, mut down, mut shift) = (a.over - f, a.under + f, slack);
         if a.v == inner {
@@ -272,75 +276,51 @@ impl Forest {
         }
         let mut link = Link { parent: outer, arc: enter as u32, up, down };
         let mut depth = self.nodes[outer as usize].depth;
-        // Turn the path from `inner` to `cut` around. The preorder of the turned subtree is that
-        // of `inner`, then of its old parent without `inner`, and so on.
+        // Turn the path from `inner` to `cut` around: `inner` and all below it move behind
+        // `outer`, then its old parent and what is left below that, and so on.
         let mut v = inner;
-        let mut from = self.at[inner as usize] as usize;
-        let mut to = from;
-        let mut above = loop {
+        let mut place = outer;
+        let mut count = 0;
+        loop {
             let old = std::mem::replace(&mut self.links[v as usize], link);
-            let (at, level) = (self.at[v as usize] as usize, self.nodes[v as usize].depth);
+            let level = self.nodes[v as usize].depth;
             depth += 1;
-            // Around what moved with the last node, up to where the subtree ends.
-            let mut end = to.max(at + 1);
-            while end < self.order.len() && self.nodes[self.order[end] as usize].depth > level {
-                end += 1;
-            }
-            let done = self.moved.len();
-            self.moved.extend_from_slice(&self.order[at..from]);
-            self.moved.extend_from_slice(&self.order[to..end]);
-            for &w in &self.moved[done..] {
-                let node = &mut self.nodes[w as usize];
+            let (mut last, mut after) = (v, v);
+            while after == v || self.nodes[after as usize].depth > level {
+                last = after;
+                let node = &mut self.nodes[last as usize];
                 node.x += shift;
                 node.depth = node.depth + depth - level;
+                after = node.next;
+                count += 1;
             }
-            (from, to) = (at, end);
+            self.join(self.prev[v as usize], after);
+            self.join(last, self.nodes[place as usize].next);
+            self.join(place, v);
+            place = last;
             if v == cut {
                 if old.parent != NONE {
                     let b = &self.arcs[old.arc as usize];
                     self.flow[old.arc as usize] = b.over - if b.u == v { old.up } else { old.down };
                 }
-                break old.parent;
+                break;
             }
             link = Link { parent: v, arc: old.arc, up: old.down, down: old.up };
             v = old.parent;
-        };
+        }
+        self.moved = (inner, count);
         if self.tree[inner as usize] != self.tree[outer as usize] {
-            for &v in &self.moved {
+            let mut v = inner;
+            for _ in 0..count {
                 self.tree[v as usize] = self.tree[outer as usize];
+                v = self.nodes[v as usize].next;
             }
         }
-        // `order[from..to]` moves to the nearest place for a child of `outer`: next to the child
-        // that held it, behind the subtree, or right behind `outer`.
-        let mut home = self.at[outer as usize] as usize + 1;
-        if within {
-            home = from;
-            while above != outer {
-                home = self.at[above as usize] as usize;
-                above = self.links[above as usize].parent;
-            }
-        } else if home <= from {
-            let recent = self.recent[outer as usize];
-            if recent != inner && self.links[recent as usize].parent == outer {
-                home = self.at[recent as usize] as usize + 1;
-            }
-            let level = self.nodes[outer as usize].depth;
-            let inside = |&&w: &&u32| self.nodes[w as usize].depth > level;
-            home += self.order[home..from].iter().take_while(inside).count();
-            self.recent[outer as usize] = inner;
-        }
-        let changed = if home <= from {
-            self.order.copy_within(home..from, home + to - from);
-            self.order[home..home + to - from].copy_from_slice(&self.moved);
-            home..to
-        } else {
-            self.order.copy_within(to..home, from);
-            self.order[home + from - to..home].copy_from_slice(&self.moved);
-            from..home
-        };
-        for i in changed {
-            self.at[self.order[i] as usize] = i as u32;
-        }
+    }
+
+    fn join(&mut self, a: u32, b: u32) {
+        self.nodes[a as usize].next = b;
+        self.prev[b as usize] = a;
     }
 }
 
