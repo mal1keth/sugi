@@ -137,7 +137,7 @@ fn break_cycles(n: usize, arcs: &mut [Arc]) {
     }
 }
 
-/// Solves with variables numbered by longest path from a source, which also is a first guess.
+/// Solves with arcs sorted by longest path from a source, which also is a first guess.
 fn solve_by_level(n: usize, arcs: &[Arc]) -> Vec<i64> {
     let out = leaving(n, arcs);
     let mut waiting = vec![0u32; n];
@@ -158,16 +158,9 @@ fn solve_by_level(n: usize, arcs: &[Arc]) -> Vec<i64> {
             }
         }
     }
-    order.sort_by_key(|&v| level[v]);
-    let mut number = vec![0; n];
-    order.iter().enumerate().for_each(|(i, &v)| number[v] = i as u32);
-    let arcs: Vec<Arc> = arcs
-        .iter()
-        .map(|a| Arc { u: number[a.u as usize], v: number[a.v as usize], ..*a })
-        .collect();
-    let guess: Vec<i64> = order.iter().map(|&v| level[v]).collect();
-    let x = solve(n, &arcs, Some(&guess));
-    number.iter().map(|&i| x[i as usize]).collect()
+    let mut arcs = arcs.to_vec();
+    arcs.sort_by_key(|a| level[a.u as usize]);
+    solve(n, &arcs, Some(&level))
 }
 
 /// Moves nodes that cost the same anywhere within some range to its least crowded rank.

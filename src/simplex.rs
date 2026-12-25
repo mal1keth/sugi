@@ -9,8 +9,9 @@
 //!
 //! A pivot costs time in proportion to the subtree it moves, so small problems are cheap per
 //! pivot. Zero flow is feasible, so solved parts put side by side are a feasible start for the
-//! whole: we solve blocks of consecutive nodes, then pairs of blocks, and so on. Callers should
-//! number nodes so that arcs join nearby numbers (say, rank by rank).
+//! whole: we solve blocks of consecutive nodes, then pairs of blocks, and so on. Nodes count in
+//! the order the arcs first mention them, so callers should list arcs that are close in the graph
+//! close together (say, rank by rank).
 
 /// Penalty on `x[v] - x[u]`: `over` per unit above `len`, `under` per unit below it.
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +54,18 @@ struct Tree {
 /// Integer `x` minimising the total penalty, each connected component shifted to start at 0.
 /// `start` is an optional guess; it affects speed, never the optimum.
 pub fn solve(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Vec<i64> {
-    let mut x = optimum(n, arcs, start).x;
+    let mut number = vec![NONE; n];
+    let mut names = Vec::with_capacity(n);
+    for v in arcs.iter().flat_map(|a| [a.u, a.v]).chain(0..n as u32) {
+        if number[v as usize] == NONE {
+            number[v as usize] = names.len() as u32;
+            names.push(v as usize);
+        }
+    }
+    let renumber = |a: &Arc| Arc { u: number[a.u as usize], v: number[a.v as usize], ..*a };
+    let arcs = arcs.iter().filter(|a| a.u != a.v).map(renumber).collect();
+    let t = optimum(arcs, names.iter().map(|&v| start.map_or(0, |s| s[v])).collect());
+
     // Connected components as disjoint sets.
     let mut set: Vec<usize> = (0..n).collect();
     fn find(set: &mut [usize], mut v: usize) -> usize {
@@ -63,37 +75,38 @@ pub fn solve(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Vec<i64> {
         }
         v
     }
-    for a in arcs {
+    for a in &t.arcs {
         let (u, v) = (find(&mut set, a.u as usize), find(&mut set, a.v as usize));
         set[u.max(v)] = u.min(v);
     }
     let mut min = vec![i64::MAX; n];
     for v in 0..n {
-        set[v] = find(&mut set, v);
-        min[set[v]] = min[set[v]].min(x[v]);
+        let root = find(&mut set, v);
+        min[root] = min[root].min(t.x[v]);
     }
+    let mut x = vec![0; n];
     for v in 0..n {
-        x[v] -= min[set[v]];
+        x[names[v]] = t.x[v] - min[find(&mut set, v)];
     }
     x
 }
 
-fn optimum(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Tree {
+fn optimum(mut arcs: Vec<Arc>, x: Vec<i64>) -> Tree {
     // Halving stops at blocks of 16 nodes.
     let level = |a: &Arc| (32 - (a.u ^ a.v).leading_zeros()).max(4);
     // Blocks in post order: a block's arcs follow those of its halves.
     let block = |a: &Arc| ((a.u as u64 | ((1u64 << level(a)) - 1)), level(a));
-    let mut arcs: Vec<Arc> = arcs.iter().filter(|a| a.u != a.v).copied().collect();
     arcs.sort_by_key(block);
     // Beyond any sum of penalties, yet safe to add to.
     arcs.iter_mut().filter(|a| a.under >= HARD).for_each(|a| a.under = i64::MAX / 4);
+    let n = x.len() as u32;
     let mut t = Tree {
         flow: vec![0; arcs.len()],
         arcs,
-        nodes: vec![Node { parent: NONE, arc: NONE, up: 0, down: 0, size: 1 }; n],
-        x: start.map_or_else(|| vec![0; n], |s| s.to_vec()),
-        order: (0..n as u32).collect(),
-        at: (0..n as u32).collect(),
+        nodes: vec![Node { parent: NONE, arc: NONE, up: 0, down: 0, size: 1 }; x.len()],
+        x,
+        order: (0..n).collect(),
+        at: (0..n).collect(),
         spare: Vec::new(),
     };
     let mut from = 0;
@@ -282,7 +295,10 @@ mod tests {
 
     /// Solves and proves optimality: a balanced flow within bounds whose value equals the cost.
     fn check(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> i64 {
-        let Tree { x, mut flow, arcs, nodes, .. } = optimum(n, arcs, start);
+        let x = start.map_or_else(|| vec![0; n], |s| s.to_vec());
+        let loops = |a: &&Arc| a.u != a.v;
+        let Tree { x, mut flow, arcs, nodes, .. } =
+            optimum(arcs.iter().filter(loops).copied().collect(), x);
         for (v, node) in nodes.iter().enumerate().filter(|(_, node)| node.parent != NONE) {
             let i = node.arc as usize;
             flow[i] = arcs[i].over - if arcs[i].u as usize == v { node.up } else { node.down };
