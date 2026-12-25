@@ -1,7 +1,7 @@
 //! The `plain` and `dot` output formats. Both count y upwards.
 use crate::{
     draw::{Num, edge},
-    parse::{Attrs, Graph, K, Val, bare},
+    parse::{Attrs, Graph, K, List, Val, bare},
     scene::Scene,
     types::{Layout, Pt},
 };
@@ -29,7 +29,7 @@ pub fn plain(s: &Scene, l: &Layout, out: &mut String) {
     let word = |a: &Attrs, k, default| id(a.get(k).unwrap_or(default)).into_owned();
     let _ = writeln!(out, "graph 1 {}", pair(l.size));
     for (i, node) in s.g.nodes.iter().enumerate() {
-        let a = s.g.attrs(node.attrs);
+        let a = Attrs::new(&node.attrs);
         let label = a.val(K::label).filter(|v| v.text != "\\N");
         let _ = writeln!(
             out,
@@ -45,7 +45,7 @@ pub fn plain(s: &Scene, l: &Layout, out: &mut String) {
         );
     }
     for (i, e) in s.g.edges.iter().enumerate() {
-        let a = s.g.attrs(e.attrs);
+        let a = Attrs::new(&e.attrs);
         let [tail, head] = [e.tail, e.head].map(|n| id(&s.g.nodes[n as usize].name));
         let points = edge(s, l, i, &a).map_or(vec![], |d| d.points);
         let _ = write!(out, "edge {tail} {head} {}", points.len());
@@ -74,7 +74,7 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
         let [w, h] = [w, h].map(|x| n(x / 72.0).to_string());
         let new = [("height", h), ("pos", point(l.nodes[i])), ("width", w)];
         let _ = write!(out, "\t{}", id(&node.name));
-        attrs(out, g, node.attrs, &new);
+        attrs(out, g, &node.attrs, &new);
     }
 
     // Subgraphs nested as in the source; an index past the end closes one.
@@ -102,7 +102,7 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
         let [tail, head] = [e.tail, e.head].map(|n| id(&g.nodes[n as usize].name));
         let _ = write!(out, "\t{tail} {} {head}", if g.directed { "->" } else { "--" });
         let mut new = vec![];
-        if let Some(d) = edge(s, l, i, &g.attrs(e.attrs)) {
+        if let Some(d) = edge(s, l, i, &Attrs::new(&e.attrs)) {
             let mut pos = vec![];
             let [tail, head] = d.ends.map(|e| e.0);
             if tail != d.points[0] {
@@ -115,7 +115,7 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
             new.push(("pos", pos.join(" ")));
         }
         new.extend(l.labels[i].map(|p| ("lp", point(p))));
-        attrs(out, g, e.attrs, &new);
+        attrs(out, g, &e.attrs, &new);
     }
     out.push_str("}\n");
 }
@@ -125,20 +125,20 @@ fn open(out: &mut String, g: &Graph, sub: usize, kind: &str, new: &[(&str, Strin
     let sub = &g.subs[sub];
     let name = if sub.name.is_empty() { "".into() } else { id(&sub.name) + " " };
     let _ = write!(out, "{kind} {name}{{\n\tgraph");
-    attrs(out, g, sub.attrs, new);
+    attrs(out, g, &sub.attrs, new);
 }
 
 /// ` [a=b, ...];`, with `new` values taking the place of old ones.
-fn attrs(out: &mut String, g: &Graph, head: u32, new: &[(&str, String)]) {
+fn attrs(out: &mut String, g: &Graph, list: &List, new: &[(&str, String)]) {
     let mut seen: Vec<&str> = new.iter().map(|n| n.0).collect();
-    let mut list: Vec<_> = new.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
-    for (k, v) in g.all_attrs(head) {
+    let mut parts: Vec<_> = new.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
+    for (k, v) in g.all(list) {
         if !seen.contains(&k) {
             seen.push(k);
-            list.push(format!("{}={}", id(k), value(v)));
+            parts.push(format!("{}={}", id(k), value(v)));
         }
     }
-    let _ = writeln!(out, " [{}];", list.join(", "));
+    let _ = writeln!(out, " [{}];", parts.join(", "));
 }
 
 #[cfg(test)]

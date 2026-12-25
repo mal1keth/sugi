@@ -388,7 +388,7 @@ mod tests {
     fn records() {
         let src = "graph { a [margin=0 fontname=Courier fontsize=10] }";
         let g = &parse(src, &[]).unwrap()[0];
-        let a = g.attrs(g.nodes[0].attrs);
+        let a = Attrs::new(&g.nodes[0].attrs);
         let field = |s| Field::parse(s, &a, &[], true);
         let mut f = field(r"<a>x\|y | {<b> 1|{2|<c>\{}}").unwrap();
         assert_eq!(f.size, (30.0, 24.0));

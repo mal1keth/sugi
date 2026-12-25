@@ -347,11 +347,12 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::{Attrs, parse};
 
     #[test]
     fn spans_and_ports() {
-        let g = &crate::parse::parse("graph { fontname=Courier fontsize=10 }", &[]).unwrap()[0];
-        let font = Font::new(&g.attrs(g.subs[0].attrs));
+        let g = &parse("graph { fontname=Courier fontsize=10 }", &[]).unwrap()[0];
+        let font = Font::new(&Attrs::new(&g.subs[0].attrs));
         let src = "<TABLE BORDER='0' CELLBORDER='1' CELLSPACING='0' CELLPADDING='1'>\
             <TR><TD ROWSPAN='2' PORT='a'>ab<BR/>c</TD><TD>&lt;</TD></TR><TR><TD PORT='b'><X>d</X></TD></TR></TABLE>";
         let mut h = Html::new(src, font);

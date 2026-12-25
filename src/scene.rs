@@ -88,7 +88,7 @@ impl Dir {
 }
 
 pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
-    let root = g.attrs(g.subs[0].attrs);
+    let root = Attrs::new(&g.subs[0].attrs);
     let rankdir = root.get(K::rankdir).unwrap_or("TB");
     let dir =
         Dir { sideways: matches!(rankdir, "LR" | "RL"), back: matches!(rankdir, "BT" | "RL") };
@@ -121,7 +121,7 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
     };
     let mut edge_labels = Vec::with_capacity(g.edges.len());
     for e in &g.edges {
-        let a = g.attrs(e.attrs);
+        let a = Attrs::new(&e.attrs);
         let int = |k, default: f64| a.num(k).unwrap_or(default).clamp(0.0, 1e6).round() as i64;
         let label =
             a.val(K::label).and_then(|v| Label::new(v, &a, &edge_names(g, e, &edge_title(g, e))));
@@ -146,9 +146,9 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
     Scene { g, input, nodes, edge_labels, clusters, cluster_names, label, dir }
 }
 
-fn node<'g>(g: &'g Graph<'g>, n: &Node, dir: Dir) -> NodeArt<'g> {
+fn node<'g>(g: &'g Graph<'g>, n: &'g Node<'g>, dir: Dir) -> NodeArt<'g> {
     static NAME: Val = Val { text: Cow::Borrowed("\\N"), html: false };
-    let a = g.attrs(n.attrs);
+    let a = Attrs::new(&n.attrs);
     let shape = Shape::new(&a);
     let names = [('N', &*n.name), ('G', &*g.subs[0].name)];
     let val = a.val(K::label).unwrap_or(&NAME);
@@ -187,17 +187,10 @@ pub fn port(node: &NodeArt, spec: Option<&str>, dir: Dir) -> (Port, Option<Rect>
         _ => None,
     };
     let compass = if cell.is_none() && compass.is_empty() { name } else { compass };
-    let side: Option<Pt> = match compass {
-        "n" => Some((0.0, -1.0)),
-        "s" => Some((0.0, 1.0)),
-        "e" => Some((1.0, 0.0)),
-        "w" => Some((-1.0, 0.0)),
-        "ne" => Some((1.0, -1.0)),
-        "nw" => Some((-1.0, -1.0)),
-        "se" => Some((1.0, 1.0)),
-        "sw" => Some((-1.0, 1.0)),
-        _ => None,
-    };
+    let has = |c| compass.contains(c) as i32 as f64;
+    let side = ["n", "s", "e", "w", "ne", "nw", "se", "sw"]
+        .contains(&compass)
+        .then(|| (has('e') - has('w'), has('s') - has('n')));
     let at = match (cell, side) {
         (Some([l, t, r, b]), _) => {
             let (dx, dy) = side.unwrap_or((0.0, 0.0));
@@ -221,7 +214,7 @@ fn add_subgraphs<'g>(
     let mut inside: Vec<Option<usize>> = vec![None; g.subs.len()];
     input.cluster_of = vec![None; g.nodes.len()];
     for (i, sub) in g.subs.iter().enumerate().skip(1) {
-        let a = g.attrs(sub.attrs);
+        let a = Attrs::new(&sub.attrs);
         let up = inside[sub.parent as usize];
         inside[i] = up;
         if !sub.name.starts_with("cluster") && !a.flag(K::cluster, false) {
@@ -270,7 +263,7 @@ impl Scene<'_> {
     /// Moves a layout to output coordinates (y down, origin at the top left) and makes room for
     /// the graph label.
     pub fn finish(&self, l: &mut Layout) {
-        let root = self.g.attrs(self.g.subs[0].attrs);
+        let root = Attrs::new(&self.g.subs[0].attrs);
         let depth = l.size.1;
         l.size = self.dir.swap(l.size);
         let mut shift = (0.0, 0.0);

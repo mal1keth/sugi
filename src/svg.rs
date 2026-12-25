@@ -244,7 +244,7 @@ fn group(
 
 pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
     let graph = &s.g.subs[0];
-    let root = s.g.attrs(graph.attrs);
+    let root = Attrs::new(&graph.attrs);
     let pad = root.num(K::pad).map_or(4.0, |p| p.clamp(0.0, 1e4) * 72.0);
     let (w, h) = (l.size.0 + 2.0 * pad, l.size.1 + 2.0 * pad);
     let scale = limit(&root).map_or(1.0, |(mw, mh, grow)| {
@@ -284,7 +284,7 @@ pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
 fn cluster(s: &Scene, l: &Layout, i: usize, out: &mut String) {
     let (sub, name) = &s.clusters[i];
     let sub = &s.g.subs[*sub];
-    let a = s.g.attrs(sub.attrs);
+    let a = Attrs::new(&sub.attrs);
     group(out, ("cluster", i), &sub.name, &a, &[('G', &sub.name)], |out, style| {
         let ((x0, y0), (x1, y1)) = l.clusters[i];
         let (color, back) = (a.get(K::color), a.get(K::bgcolor));
@@ -305,7 +305,7 @@ fn cluster(s: &Scene, l: &Layout, i: usize, out: &mut String) {
 
 fn node(s: &Scene, at: Pt, i: usize, out: &mut String) {
     let (art, name) = (&s.nodes[i], &*s.g.nodes[i].name);
-    let a = s.g.attrs(s.g.nodes[i].attrs);
+    let a = Attrs::new(&s.g.nodes[i].attrs);
     group(out, ("node", i), name, &a, &[('N', name), ('G', &s.g.subs[0].name)], |out, style| {
         let color = a.get(K::color);
         let stroke = color.unwrap_or("black");
@@ -384,7 +384,7 @@ fn record(out: &mut String, f: &Field, c: Pt, pen: &str) {
 
 fn draw_edge(s: &Scene, l: &Layout, i: usize, out: &mut String) {
     let e = &s.g.edges[i];
-    let a = s.g.attrs(e.attrs);
+    let a = Attrs::new(&e.attrs);
     let name = edge_title(s.g, e);
     let names = &edge_names(s.g, e, &name);
     group(out, ("edge", i), &name, &a, names, |out, style| {

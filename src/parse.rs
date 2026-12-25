@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 /// Attributes the program reads; the discriminant is the interned key.
 macro_rules! known {
@@ -32,61 +33,33 @@ impl<'a> Val<'a> {
     }
 }
 
-const NONE: u32 = u32::MAX;
+/// Interned keys and their values, later ones winning.
+type Settings<'a> = Vec<(u32, Val<'a>)>;
 
-/// Persistent lists, newest link first, so that objects can share their defaults.
-#[derive(Default)]
-struct Lists<'a>(Vec<Attr<'a>>);
-
-struct Attr<'a> {
-    key: u32,
-    next: u32,
-    val: Val<'a>,
-}
-
-impl<'a> Lists<'a> {
-    fn iter(&self, mut head: u32) -> impl Iterator<Item = &Attr<'a>> {
-        std::iter::from_fn(move || {
-            let a = self.0.get(head as usize)?;
-            head = a.next;
-            Some(a)
-        })
-    }
-
-    fn push(&mut self, head: &mut u32, key: u32, val: Val<'a>) {
-        self.0.push(Attr { key, next: *head, val });
-        *head = self.0.len() as u32 - 1;
-    }
-
-    /// Like `push`, but drops an older value so that lists of defaults stay short.
-    fn replace(&mut self, head: &mut u32, key: u32, val: Val<'a>) {
-        if self.iter(*head).any(|a| a.key == key) {
-            let old: Vec<_> = self.iter(*head).map(|a| (a.key, a.val.clone())).collect();
-            *head = NONE;
-            for (k, v) in old.into_iter().rev().filter(|a| a.0 != key) {
-                self.push(head, k, v);
-            }
-        }
-        self.push(head, key, val);
-    }
+/// The attributes of an object.
+#[derive(Clone, Default)]
+pub struct List<'a> {
+    /// Shared by all objects made under the same defaults.
+    defaults: Rc<Settings<'a>>,
+    own: Settings<'a>,
 }
 
 pub struct Node<'a> {
     pub name: Cow<'a, str>,
-    pub attrs: u32,
+    pub attrs: List<'a>,
 }
 
-pub struct Edge {
+pub struct Edge<'a> {
     pub tail: u32,
     pub head: u32,
-    pub attrs: u32,
+    pub attrs: List<'a>,
 }
 
 pub struct Sub<'a> {
     pub name: Cow<'a, str>,
     /// Index of an earlier subgraph; 0 is the graph itself.
     pub parent: u32,
-    pub attrs: u32,
+    pub attrs: List<'a>,
     /// Empty for the graph itself, which holds every node.
     pub nodes: Vec<u32>,
 }
@@ -96,26 +69,16 @@ pub struct Graph<'a> {
     pub directed: bool,
     pub strict: bool,
     pub nodes: Vec<Node<'a>>,
-    pub edges: Vec<Edge>,
+    pub edges: Vec<Edge<'a>>,
     pub subs: Vec<Sub<'a>>,
-    lists: Lists<'a>,
     keys: Vec<Cow<'a, str>>,
 }
 
 impl<'a> Graph<'a> {
-    pub fn attrs(&self, head: u32) -> Attrs<'_> {
-        let mut out = Attrs([None; KNOWN.len()]);
-        for a in self.lists.iter(head) {
-            if let Some(slot @ None) = out.0.get_mut(a.key as usize) {
-                *slot = Some(&a.val);
-            }
-        }
-        out
-    }
-
-    /// Every attribute set from `head`, newest first; a key may repeat.
-    pub fn all_attrs(&self, head: u32) -> impl Iterator<Item = (&str, &Val<'a>)> {
-        self.lists.iter(head).map(|a| (&*self.keys[a.key as usize], &a.val))
+    /// Everything set in `list`, newest first; a key may repeat.
+    pub fn all<'g>(&'g self, list: &'g List<'a>) -> impl Iterator<Item = (&'g str, &'g Val<'a>)> {
+        let all = list.defaults.iter().chain(&list.own).rev();
+        all.map(|(k, v)| (&*self.keys[*k as usize], v))
     }
 }
 
@@ -123,6 +86,15 @@ impl<'a> Graph<'a> {
 pub struct Attrs<'g>([Option<&'g Val<'g>>; KNOWN.len()]);
 
 impl<'g> Attrs<'g> {
+    pub fn new(list: &'g List<'g>) -> Self {
+        let mut out = Attrs([None; KNOWN.len()]);
+        for (k, v) in list.defaults.iter().chain(&list.own) {
+            if let Some(slot) = out.0.get_mut(*k as usize) {
+                *slot = Some(v);
+            }
+        }
+        out
+    }
     pub fn val(&self, k: K) -> Option<&'g Val<'g>> {
         self.0[k as usize]
     }
@@ -352,10 +324,11 @@ pub fn bare(s: &str) -> bool {
 type End<'a> = (u32, Option<Cow<'a, str>>);
 
 /// An open `{ ... }`.
+#[derive(Default)]
 struct Scope<'a> {
     sub: u32,
-    node_attrs: u32,
-    edge_attrs: u32,
+    node_defaults: Rc<Settings<'a>>,
+    edge_defaults: Rc<Settings<'a>>,
     /// Operands of the current statement: `ends[starts[i]..starts[i + 1]]`.
     starts: Vec<usize>,
     ends: Vec<End<'a>>,
@@ -400,9 +373,8 @@ impl<'a> Parser<'a> {
         }
         let name = self.lex.name()?;
         self.lex.expect("{")?;
-        self.g.subs.push(Sub { name, parent: 0, attrs: NONE, nodes: vec![] });
-        let mut root =
-            Scope { sub: 0, node_attrs: NONE, edge_attrs: NONE, starts: vec![], ends: vec![] };
+        self.g.subs.push(Sub { name, parent: 0, attrs: List::default(), nodes: vec![] });
+        let mut root = Scope::default();
         for &(kind, k, v) in cli {
             let key = self.key(k.into());
             self.set(&mut root, kind, vec![(key, Val::plain(v))]);
@@ -420,14 +392,15 @@ impl<'a> Parser<'a> {
     }
 
     /// Changes the graph's own attributes, or the defaults for nodes or edges, from here on.
-    fn set(&mut self, s: &mut Scope, kind: &str, attrs: Vec<(u32, Val<'a>)>) {
-        let head = match kind {
-            "graph" | "G" => &mut self.g.subs[s.sub as usize].attrs,
-            "node" | "N" => &mut s.node_attrs,
-            _ => &mut s.edge_attrs,
-        };
+    fn set(&mut self, s: &mut Scope<'a>, kind: &str, attrs: Settings<'a>) {
+        let defaults = Rc::make_mut(match kind {
+            "graph" | "G" => &mut self.g.subs[s.sub as usize].attrs.defaults,
+            "node" | "N" => &mut s.node_defaults,
+            _ => &mut s.edge_defaults,
+        });
         for (k, v) in attrs {
-            self.g.lists.replace(head, k, v);
+            defaults.retain(|a| a.0 != k);
+            defaults.push((k, v));
         }
     }
 
@@ -452,7 +425,9 @@ impl<'a> Parser<'a> {
                     let name = if self.lex.eat("subgraph")? { self.lex.name()? } else { "".into() };
                     self.lex.expect("{")?;
                     let sub = self.subgraph(s.sub, name);
-                    let inner = Scope { sub, starts: vec![], ends: vec![], ..s };
+                    let (node_defaults, edge_defaults) =
+                        (s.node_defaults.clone(), s.edge_defaults.clone());
+                    let inner = Scope { sub, node_defaults, edge_defaults, ..Scope::default() };
                     outer.push(std::mem::replace(&mut s, inner));
                     continue;
                 }
@@ -501,19 +476,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Ends a node or edge statement.
-    fn finish(&mut self, s: &mut Scope<'a>, attrs: &[(u32, Val<'a>)]) {
+    fn finish(&mut self, s: &mut Scope<'a>, attrs: &Settings<'a>) {
         if s.starts.len() == 1 {
             for (n, _) in &s.ends {
-                for (k, v) in attrs {
-                    self.g.lists.push(&mut self.g.nodes[*n as usize].attrs, *k, v.clone());
-                }
+                self.g.nodes[*n as usize].attrs.own.extend_from_slice(attrs);
             }
         }
         s.starts.push(s.ends.len());
         for w in s.starts.windows(3) {
             for t in &s.ends[w[0]..w[1]] {
                 for h in &s.ends[w[1]..w[2]] {
-                    self.edge(s.edge_attrs, t, h, attrs);
+                    self.edge(&s.edge_defaults, t, h, attrs);
                 }
             }
         }
@@ -521,7 +494,13 @@ impl<'a> Parser<'a> {
         s.ends.clear();
     }
 
-    fn edge(&mut self, defaults: u32, t: &End<'a>, h: &End<'a>, attrs: &[(u32, Val<'a>)]) {
+    fn edge(
+        &mut self,
+        defaults: &Rc<Settings<'a>>,
+        t: &End<'a>,
+        h: &End<'a>,
+        attrs: &Settings<'a>,
+    ) {
         let new = self.g.edges.len();
         let mut at = new;
         if self.g.strict {
@@ -530,17 +509,14 @@ impl<'a> Parser<'a> {
             at = *self.pairs.entry(pair).or_insert(new as u32) as usize;
         }
         if at == new {
-            self.g.edges.push(Edge { tail: t.0, head: h.0, attrs: defaults });
+            let attrs = List { defaults: defaults.clone(), own: vec![] };
+            self.g.edges.push(Edge { tail: t.0, head: h.0, attrs });
         }
-        let list = &mut self.g.edges[at].attrs;
+        let own = &mut self.g.edges[at].attrs.own;
         for (k, port) in [(K::tailport, &t.1), (K::headport, &h.1)] {
-            if let Some(p) = port {
-                self.g.lists.push(list, k as u32, Val::plain(p.clone()));
-            }
+            own.extend(port.iter().map(|p| (k as u32, Val::plain(p.clone()))));
         }
-        for (k, v) in attrs {
-            self.g.lists.push(list, *k, v.clone());
-        }
+        own.extend_from_slice(attrs);
     }
 
     /// Finds or makes a node, puts it in the current subgraph and reads its `:port:compass`.
@@ -548,7 +524,8 @@ impl<'a> Parser<'a> {
         let new = self.g.nodes.len() as u32;
         let n = *self.names.entry(name.clone()).or_insert(new);
         if n == new {
-            self.g.nodes.push(Node { name, attrs: s.node_attrs });
+            let attrs = List { defaults: s.node_defaults.clone(), own: vec![] };
+            self.g.nodes.push(Node { name, attrs });
         }
         let mut sub = s.sub;
         while sub != 0 && self.members.insert((sub, n)) {
@@ -574,14 +551,14 @@ impl<'a> Parser<'a> {
             sub = *self.subs.entry((parent, name.clone())).or_insert(new);
         }
         if sub == new {
-            let attrs = self.g.subs[parent as usize].attrs;
+            let attrs = self.g.subs[parent as usize].attrs.clone();
             self.g.subs.push(Sub { name, parent, attrs, nodes: vec![] });
         }
         sub
     }
 
     /// `[a=b, c=d; e=f] [g=h]`.
-    fn attr_lists(&mut self) -> Result<Vec<(u32, Val<'a>)>, String> {
+    fn attr_lists(&mut self) -> Result<Settings<'a>, String> {
         let mut out = vec![];
         while self.lex.eat("[")? {
             while !self.lex.eat("]")? {
@@ -620,7 +597,7 @@ mod tests {
         assert_eq!(edges(&g), ["a>b", "a>c", "b>d", "c>d", "-.5>é"]);
         assert_eq!(g.nodes[4].name, "xyz");
         assert_eq!(g.subs[2].nodes.len(), 3);
-        assert_eq!(g.attrs(g.edges[2].attrs).get(K::headport), Some("p:ne"));
+        assert_eq!(Attrs::new(&g.edges[2].attrs).get(K::headport), Some("p:ne"));
     }
 
     #[test]
@@ -629,13 +606,13 @@ mod tests {
             "digraph { node [shape=box]; a; subgraph s { graph [x=1]; node [shape=circle color=red]; b; a }
              c; node [shape=\"\"]; d; a [color=blue] edge [w=1]; a -> b [w=2]; a -> c }",
         );
-        let get = |n: usize, k| g.attrs(g.nodes[n].attrs).get(k);
+        let get = |n: usize, k| Attrs::new(&g.nodes[n].attrs).get(k);
         assert_eq!(
             [0, 1, 2, 3].map(|n| get(n, K::shape)),
             [Some("box"), Some("circle"), Some("box"), None]
         );
         assert_eq!([0, 1, 2].map(|n| get(n, K::color)), [Some("blue"), Some("red"), None]);
-        let first = |e: &Edge| g.all_attrs(e.attrs).next().unwrap().1.text.to_string();
+        let first = |e: &Edge| g.all(&e.attrs).next().unwrap().1.text.to_string();
         assert_eq!(g.edges.iter().map(first).collect::<Vec<_>>(), ["2", "1"]);
         assert_eq!(g.subs[1].nodes, [1, 0]);
     }
