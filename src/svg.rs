@@ -350,13 +350,14 @@ fn outline(out: &mut String, art: &NodeArt, c: Pt, style: &Style, fill: &str, st
                 line(out, pen, fold, (r, fold.1));
             }
             Form::Cylinder => {
-                // Body with both lids, then the front edge of the top one.
+                // Body with both lids, then the front edge of the top one, the same way round so that
+                // it does not cut a hole.
                 let k = (b - t) / 11.0;
                 let [l, r, top, bottom, x, k] = [l, r, t + k, b - k, x, k].map(n);
                 let _ = writeln!(
                     out,
                     "<path{pen} d=\"M{l},{top}A{x},{k} 0 0 1 {r},{top}L{r},{bottom}A{x},{k} 0 0 1 {l},{bottom}\
-                     zM{l},{top}A{x},{k} 0 0 0 {r},{top}\"/>"
+                     zM{r},{top}A{x},{k} 0 0 1 {l},{top}\"/>"
                 );
             }
             Form::Box | Form::Record => rect(out, pen, [l, t, r, b], style.rounded),
