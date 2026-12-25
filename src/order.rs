@@ -702,35 +702,47 @@ impl Search {
         let limit = self.work + budget;
         let sweeps = (budget / (7 * size)).min(100) as usize;
         let explore = self.work + budget / 3;
+        let first = sweeps.min(10);
         let mut best = (u64::MAX, vec![]);
-        let (mut pick, mut dull, mut curved) = (0, 0, true);
+        let (mut pick, mut dull, mut curved) = (0, 0, false);
         while best.0 > 0 && dull < 3 && self.work < explore {
-            self.visit(c, (verts.start + pick % verts.len()) as u32);
-            pick = pick.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15) >> 3;
-            let mut here = self.save(c);
-            let warm = sweeps.min(10);
-            for i in 0..warm {
-                if here.0 > 0 {
+            // Where the search starts can matter a lot, and shows early.
+            let mut warm = (u64::MAX, vec![]);
+            let race = if best.0 == u64::MAX && budget > 60 * size { 3 } else { 1 };
+            for _ in 0..race {
+                self.visit(c, (verts.start + pick % verts.len()) as u32);
+                pick = pick.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15) >> 3;
+                warm = warm.min(self.save(c));
+                for i in 0..first {
+                    if warm.0 == 0 {
+                        break;
+                    }
                     self.sweep(c, i % 2 == 0, 0.001);
                     // Counting takes longer than sweeping.
-                    if budget > 100 * size || i + 2 >= warm {
-                        here = here.min(self.save(c));
+                    if budget > 100 * size || i + 2 >= first {
+                        warm = warm.min(self.save(c));
                     }
                 }
+                if warm.0 == 0 {
+                    break;
+                }
             }
-            // Trees are better off without.
-            if curved && here.0 > 0 {
-                self.restore(c, &here.1);
-                (0..sweeps)
-                    .for_each(|i| self.sweep(c, i % 2 == 0, (i as f64 + 0.5) / sweeps as f64));
-                let after = self.save(c);
-                curved = after.0 < here.0;
-                here = here.min(after);
+            // The two-sided sweeps can fold a graph that was nearly flat, so see what works.
+            let mut here = (u64::MAX, vec![]);
+            let ways = if best.0 == u64::MAX { vec![false, true] } else { vec![curved] };
+            for two_sided in ways {
+                self.restore(c, &warm.1);
+                for i in (0..sweeps).filter(|_| two_sided && here.0 > 0) {
+                    self.sweep(c, i % 2 == 0, (i as f64 + 0.5) / sweeps as f64);
+                }
+                self.wake(c);
+                self.settle(c, limit);
+                let settled = self.save(c);
+                if settled.0 < here.0 {
+                    curved = two_sided;
+                    here = settled;
+                }
             }
-            self.restore(c, &here.1);
-            self.wake(c);
-            self.settle(c, limit);
-            let here = self.save(c);
             dull = if here.0 >= best.0 - best.0 / 128 { dull + 1 } else { 0 };
             best = best.min(here);
         }
