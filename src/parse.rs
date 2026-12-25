@@ -758,10 +758,16 @@ mod tests {
              c; node [shape=\"\"]; d; a [color=blue] edge [w=1]; a -> b [w=2]; a -> c }",
         );
         let get = |n: usize, k| g.attrs(g.nodes[n].attrs).get(k);
-        assert_eq!([0, 1, 2, 3].map(|n| get(n, K::shape)), [Some("box"), Some("circle"), Some("box"), None]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|n| get(n, K::shape)),
+            [Some("box"), Some("circle"), Some("box"), None]
+        );
         assert_eq!([0, 1, 2].map(|n| get(n, K::color)), [Some("blue"), Some("red"), None]);
         let first = |e: &Edge| g.all_attrs(e.attrs).next().map(|a| a.1.text.to_string());
-        assert_eq!(g.edges.iter().map(first).collect::<Vec<_>>(), [Some("2".into()), Some("1".into())]);
+        assert_eq!(
+            g.edges.iter().map(first).collect::<Vec<_>>(),
+            [Some("2".into()), Some("1".into())]
+        );
         assert_eq!(g.subs[1].nodes, [1, 0]);
     }
 
@@ -778,8 +784,13 @@ mod tests {
         }
         let deep = "digraph {".to_string() + &"{".repeat(200_000);
         assert!(parse(&deep, &[]).is_err());
-        for (i, _) in "strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }".char_indices() {
-            let _ = parse(&"strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }"[..i], &[]);
+        for (i, _) in
+            "strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }".char_indices()
+        {
+            let _ = parse(
+                &"strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }"[..i],
+                &[],
+            );
         }
     }
 }
