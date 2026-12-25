@@ -13,41 +13,41 @@ pub enum Html<'g> {
 }
 
 pub struct Table<'g> {
+    frame: Frame<'g>,
     cells: Vec<Cell<'g>>,
     /// Width of each column and height of each row.
     cols: Vec<f64>,
     rows: Vec<f64>,
-    border: f64,
     spacing: f64,
-    min: Pt,
-    look: Look<'g>,
-}
-
-/// What tables and cells have in common.
-struct Look<'g> {
-    fill: Option<&'g str>,
-    color: &'g str,
-    port: Option<&'g str>,
-    rounded: bool,
-    /// Relative to the node centre, once placed.
-    rect: Rect,
 }
 
 struct Cell<'g> {
+    frame: Frame<'g>,
     row: usize,
     col: usize,
     rowspan: usize,
     colspan: usize,
     /// Border plus padding.
     inset: f64,
-    border: f64,
-    min: Pt,
     /// Where the content goes across and down, from -1 to 1.
     align: Pt,
-    look: Look<'g>,
     content: Html<'g>,
 }
 
+/// What tables and cells have in common.
+struct Frame<'g> {
+    fill: Option<&'g str>,
+    color: &'g str,
+    port: Option<&'g str>,
+    rounded: bool,
+    border: f64,
+    /// The size asked for.
+    min: Pt,
+    /// Relative to the node centre, once placed.
+    rect: Rect,
+}
+
+#[derive(Default)]
 struct Tag<'g> {
     name: String,
     closing: bool,
@@ -61,10 +61,6 @@ impl<'g> Tag<'g> {
     fn num(&self, key: &str) -> Option<f64> {
         self.get(key)?.trim().parse().ok().filter(|x| (0.0..1e5).contains(x))
     }
-    /// The size asked for.
-    fn min(&self) -> Pt {
-        (self.num("width").unwrap_or(0.0), self.num("height").unwrap_or(0.0))
-    }
     fn align(&self, key: &str) -> f64 {
         match self.get(key).map(str::to_ascii_lowercase).as_deref() {
             Some("left" | "top") => -1.0,
@@ -72,64 +68,58 @@ impl<'g> Tag<'g> {
             _ => 0.0,
         }
     }
-    fn look(&self, color: &'g str) -> Look<'g> {
-        Look {
+    fn frame(&self, color: &'g str, border: f64) -> Frame<'g> {
+        Frame {
             fill: self.get("bgcolor"),
             color: self.get("color").unwrap_or(color),
             port: self.get("port"),
             rounded: self.get("style").is_some_and(|s| s.to_ascii_lowercase().contains("rounded")),
+            border: self.num("border").unwrap_or(border),
+            min: (self.num("width").unwrap_or(0.0), self.num("height").unwrap_or(0.0)),
             rect: [0.0; 4],
         }
     }
 }
 
-/// Reads a tag at the start of `s` and returns the rest.
+/// Reads a tag at the start of `s` and returns the rest. A comment is a tag without a name.
 fn tag(s: &str) -> Option<(Tag<'_>, &str)> {
     let s = s.strip_prefix('<')?;
     if let Some(comment) = s.strip_prefix("!--") {
-        let end = comment.find("-->")?;
-        return Some((
-            Tag { name: String::new(), closing: false, attrs: vec![] },
-            &comment[end + 3..],
-        ));
+        return Some((Tag::default(), comment.split_once("-->")?.1));
     }
     let closing = s.starts_with('/');
     let s = s.trim_start_matches('/');
-    let end = s.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(s.len());
+    let end = s.find(|c: char| !c.is_ascii_alphanumeric())?;
     let mut tag = Tag { name: s[..end].to_ascii_lowercase(), closing, attrs: vec![] };
     let mut s = s[end..].trim_start();
-    while !s.is_empty() {
+    loop {
         if let Some(rest) = s.strip_prefix('>') {
             return Some((tag, rest));
         }
-        let end = s.find(|c: char| c.is_whitespace() || "=>/".contains(c)).unwrap_or(s.len());
-        let key = &s[..end];
-        s = s[end..].trim_start();
+        let (key, rest) = s.split_at(s.find(|c: char| c.is_whitespace() || "=>/".contains(c))?);
+        s = rest.trim_start();
         let Some(rest) = s.strip_prefix('=') else {
             // A lone word or the slash of `<br/>`.
             s = s.strip_prefix('/').unwrap_or(s);
             continue;
         };
         let rest = rest.trim_start();
-        let quote = rest.chars().next().filter(|c| "\"'".contains(*c));
-        let (value, rest) = match quote {
-            Some(q) => rest[1..].split_once(q)?,
-            None => rest.split_at(rest.find(|c: char| c.is_whitespace() || c == '>')?),
+        let (value, rest) = match rest.chars().next()? {
+            quote @ ('"' | '\'') => rest[1..].split_once(quote)?,
+            _ => rest.split_at(rest.find(|c: char| c.is_whitespace() || c == '>')?),
         };
         tag.attrs.push((key, value));
         s = rest.trim_start();
     }
-    None
 }
 
 /// Parses until the end of the enclosing cell, or of `s`.
-fn content<'g>(s: &mut &'g str, base: Font<'g>, depth: u32) -> Html<'g> {
-    let mut fonts = vec![base];
-    let mut done = vec![];
+fn content<'g>(s: &mut &'g str, mut font: Font<'g>, depth: u32) -> Html<'g> {
+    let mut outer_fonts = vec![];
+    let mut lines = vec![];
     let mut runs: Vec<Text> = vec![];
     let mut table = None;
     while !s.is_empty() {
-        let font = fonts[fonts.len() - 1];
         let Some((t, rest)) = tag(s) else {
             let end = s[1..].find('<').map_or(s.len(), |i| i + 1);
             let mut words = String::new();
@@ -143,55 +133,51 @@ fn content<'g>(s: &mut &'g str, base: Font<'g>, depth: u32) -> Html<'g> {
             *s = &s[end..];
             if !words.is_empty() {
                 // Backslashes are plain characters here; entities are not.
-                runs.push(Text::new(&words.replace('\\', "\\\\"), font, &|_| None));
+                runs.push(Text::new(&words.replace('\\', "\\\\"), font, &[]));
             }
             continue;
         };
-        match (&*t.name, t.closing) {
-            ("td" | "th" | "tr" | "table", true) => break,
-            ("table", false) if depth < 50 => {
-                *s = rest;
-                table = Some(self::table(s, &t, font, depth + 1));
-                continue;
-            }
-            ("br", _) => {
-                if runs.is_empty() {
-                    runs.push(Text::new("", font, &|_| None));
-                }
-                done.push((std::mem::take(&mut runs), t.align("align")));
-            }
-            ("b" | "i" | "u" | "font", true) => {
-                if fonts.len() > 1 {
-                    fonts.pop();
-                }
-            }
-            (name @ ("b" | "i" | "u" | "font"), false) => fonts.push(Font {
-                name: t.get("face").unwrap_or(font.name),
-                size: t.num("point-size").unwrap_or(font.size),
-                color: t.get("color").unwrap_or(font.color),
-                bold: font.bold || name == "b",
-                italic: font.italic || name == "i",
-                underline: font.underline || name == "u",
-            }),
-            _ => (),
+        if t.closing && matches!(&*t.name, "td" | "th" | "tr" | "table") {
+            break;
         }
         *s = rest;
+        match &*t.name {
+            "table" if depth < 50 => table = Some(self::table(s, &t, font, depth + 1)),
+            "br" => {
+                if runs.is_empty() {
+                    runs.push(Text::new("", font, &[]));
+                }
+                lines.push((std::mem::take(&mut runs), t.align("align")));
+            }
+            "b" | "i" | "u" | "font" if t.closing => font = outer_fonts.pop().unwrap_or(font),
+            "b" | "i" | "u" | "font" => {
+                outer_fonts.push(font);
+                font = Font {
+                    name: t.get("face").unwrap_or(font.name),
+                    size: t.num("point-size").unwrap_or(font.size),
+                    color: t.get("color").unwrap_or(font.color),
+                    bold: font.bold || t.name == "b",
+                    italic: font.italic || t.name == "i",
+                    underline: font.underline || t.name == "u",
+                };
+            }
+            _ => (),
+        }
     }
     if let Some(t) = table {
         return Html::Table(t);
     }
-    if !runs.is_empty() || done.is_empty() {
-        done.push((runs, 0.0));
+    if !runs.is_empty() || lines.is_empty() {
+        lines.push((runs, 0.0));
     }
-    Html::Text(done)
+    Html::Text(lines)
 }
 
 /// Parses rows and cells up to and including `</table>`.
 fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<'g> {
-    let border = t.num("border").unwrap_or(1.0);
-    let look = t.look("black");
+    let frame = t.frame("black", 1.0);
     let mut cells: Vec<Cell> = vec![];
-    // First free row of each column, and the current row counted from 1.
+    // First free row of each column, and the current row, both counted from 1.
     let mut free: Vec<usize> = vec![];
     let mut row = 0;
     while let Some(start) = s.find('<') {
@@ -205,22 +191,21 @@ fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<
                 row = row.max(1);
                 let span = |key| c.num(key).map_or(1, |n| (n as usize).clamp(1, 1000));
                 let (rowspan, colspan) = (span("rowspan"), span("colspan"));
-                let fits = |at: usize| free.iter().skip(at).take(colspan).all(|&f| f < row);
-                let col = (0..=free.len()).find(|&at| fits(at)).unwrap_or(0);
+                let fits = |at: &usize| free.iter().skip(*at).take(colspan).all(|&f| f < row);
+                let col = (0..free.len()).find(fits).unwrap_or(free.len());
                 free.resize(free.len().max(col + colspan), 0);
                 free[col..col + colspan].fill(row + rowspan - 1);
-                let border = c.num("border").or(t.num("cellborder")).unwrap_or(border);
+                let frame = c.frame(frame.color, t.num("cellborder").unwrap_or(frame.border));
+                let padding = c.num("cellpadding").or(t.num("cellpadding")).unwrap_or(2.0);
                 cells.push(Cell {
                     row: row - 1,
                     col,
                     rowspan,
                     colspan,
-                    inset: border + c.num("cellpadding").or(t.num("cellpadding")).unwrap_or(2.0),
-                    border,
-                    min: c.min(),
+                    inset: frame.border + padding,
                     align: (c.align("align"), c.align("valign")),
-                    look: c.look(look.color),
                     content: content(s, font, depth),
+                    frame,
                 });
             }
             _ => (),
@@ -229,11 +214,11 @@ fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<
     let spacing = t.num("cellspacing").unwrap_or(2.0);
     let size = |c: &Cell| {
         let (w, h) = c.content.size();
-        ((w + 2.0 * c.inset).max(c.min.0), (h + 2.0 * c.inset).max(c.min.1))
+        ((w + 2.0 * c.inset).max(c.frame.min.0), (h + 2.0 * c.inset).max(c.frame.min.1))
     };
     let cols = tracks(cells.iter().map(|c| (c.col, c.colspan, size(c).0)), spacing);
     let rows = tracks(cells.iter().map(|c| (c.row, c.rowspan, size(c).1)), spacing);
-    Table { cells, cols, rows, border, spacing, min: t.min(), look }
+    Table { frame, cells, cols, rows, spacing }
 }
 
 /// Sizes of columns or rows that hold cells of (start, span, size).
@@ -250,6 +235,10 @@ fn tracks(cells: impl Iterator<Item = (usize, usize, f64)>, spacing: f64) -> Vec
     out
 }
 
+fn line_size(runs: &[Text]) -> Pt {
+    runs.iter().fold((0.0, 0.0), |(w, h), r| (w + r.size.0, f64::max(h, r.size.1)))
+}
+
 impl<'g> Html<'g> {
     pub fn new(mut s: &'g str, font: Font<'g>) -> Html<'g> {
         content(&mut s, font, 0)
@@ -261,18 +250,20 @@ impl<'g> Html<'g> {
                 let (lw, lh) = line_size(runs);
                 (f64::max(w, lw), h + lh)
             }),
-            Html::Table(t) => t.size(),
+            Html::Table(t) => {
+                (t.along(&t.cols).max(t.frame.min.0), t.along(&t.rows).max(t.frame.min.1))
+            }
         }
     }
 
     /// Fits tables into `rect`.
     pub fn place(&mut self, rect: Rect) {
         let Html::Table(t) = self else { return };
-        t.look.rect = rect;
+        t.frame.rect = rect;
         // Where each track starts, and one more after the last.
         let starts = |from: f64, to: f64, sizes: &[f64]| {
             let spare = (to - from - t.along(sizes)) / sizes.len().max(1) as f64;
-            let mut out = vec![from + t.border + t.spacing];
+            let mut out = vec![from + t.frame.border + t.spacing];
             for (i, size) in sizes.iter().enumerate() {
                 out.push(out[i] + size + spare + t.spacing);
             }
@@ -282,19 +273,16 @@ impl<'g> Html<'g> {
         for c in &mut t.cells {
             let (r, b) = (xs[c.col + c.colspan] - t.spacing, ys[c.row + c.rowspan] - t.spacing);
             let (l, t, i) = (xs[c.col], ys[c.row], c.inset);
-            c.look.rect = [l, t, r, b];
+            c.frame.rect = [l, t, r, b];
             c.content.place([l + i, t + i, r - i, b - i]);
         }
     }
 
     pub fn find(&self, port: &str) -> Option<Rect> {
         let Html::Table(t) = self else { return None };
-        if t.look.port == Some(port) {
-            return Some(t.look.rect);
-        }
-        t.cells.iter().find_map(|c| {
-            if c.look.port == Some(port) { Some(c.look.rect) } else { c.content.find(port) }
-        })
+        let own = |f: &Frame| (f.port == Some(port)).then_some(f.rect);
+        let in_cell = |c: &Cell| own(&c.frame).or_else(|| c.content.find(port));
+        own(&t.frame).or_else(|| t.cells.iter().find_map(in_cell))
     }
 
     /// Draws around `at`; text is centred there, tables go where they were placed.
@@ -314,55 +302,45 @@ impl<'g> Html<'g> {
                 }
             }
             Html::Table(t) => {
-                t.look.draw(out, at, t.border);
+                t.frame.draw(out, at);
                 for c in &t.cells {
-                    c.look.draw(out, at, c.border);
+                    c.frame.draw(out, at);
+                    if let Html::Table(_) = c.content {
+                        c.content.draw(out, at);
+                        continue;
+                    }
                     let (w, h) = c.content.size();
-                    let [l, t, r, b] = c.look.rect;
+                    let [l, t, r, b] = c.frame.rect;
                     let dx = ((r - l - w) / 2.0 - c.inset).max(0.0);
                     let dy = ((b - t - h) / 2.0 - c.inset).max(0.0);
-                    let (mut x, mut y) = (at.0 + (l + r) / 2.0, at.1 + (t + b) / 2.0);
-                    (x, y) = (x + dx * c.align.0, y + dy * c.align.1);
-                    if let Html::Table(_) = c.content {
-                        (x, y) = at;
-                    }
-                    c.content.draw(out, (x, y));
+                    let (x, y) = (at.0 + (l + r) / 2.0, at.1 + (t + b) / 2.0);
+                    c.content.draw(out, (x + dx * c.align.0, y + dy * c.align.1));
                 }
             }
         }
     }
 }
 
-fn line_size(runs: &[Text]) -> Pt {
-    runs.iter().fold((0.0, 0.0), |(w, h), r| (w + r.size.0, f64::max(h, r.size.1)))
-}
-
 impl Table<'_> {
     /// Room taken by columns or rows with their spacing and the border.
     fn along(&self, sizes: &[f64]) -> f64 {
-        sizes.iter().sum::<f64>() + self.spacing * (sizes.len() + 1) as f64 + 2.0 * self.border
-    }
-
-    fn size(&self) -> Pt {
-        (self.along(&self.cols).max(self.min.0), self.along(&self.rows).max(self.min.1))
+        let gaps = self.spacing * (sizes.len() + 1) as f64;
+        sizes.iter().sum::<f64>() + gaps + 2.0 * self.frame.border
     }
 }
 
-impl Look<'_> {
-    fn draw(&self, out: &mut String, at: Pt, border: f64) {
-        let mut pen = String::new();
-        svg::paint(&mut pen, "fill", self.fill.unwrap_or(""));
-        svg::paint(&mut pen, "stroke", if border > 0.0 { self.color } else { "" });
-        if border > 1.0 {
-            pen.push_str(&format!(" stroke-width=\"{border}\""));
+impl Frame<'_> {
+    fn draw(&self, out: &mut String, at: Pt) {
+        if self.fill.is_none() && self.border == 0.0 {
+            return;
         }
-        if self.fill.is_some() || border > 0.0 {
-            // Strokes straddle the outline, so move it in by half the border.
-            let i = border / 2.0;
-            let [l, t, r, b] = self.rect;
-            let r = [at.0 + l + i, at.1 + t + i, at.0 + r - i, at.1 + b - i];
-            svg::rect(out, &pen, r, self.rounded);
-        }
+        let stroke = if self.border > 0.0 { self.color } else { "" };
+        let pen = svg::pen(self.fill.unwrap_or(""), stroke, self.border.max(1.0), "");
+        // Strokes straddle the outline, so move it in by half the border.
+        let i = self.border / 2.0;
+        let [l, t, r, b] = self.rect;
+        let rect = [at.0 + l + i, at.1 + t + i, at.0 + r - i, at.1 + b - i];
+        svg::rect(out, &pen, rect, self.rounded);
     }
 }
 
@@ -372,14 +350,8 @@ mod tests {
 
     #[test]
     fn spans_and_ports() {
-        let font = Font {
-            name: "Courier",
-            size: 10.0,
-            color: "",
-            bold: false,
-            italic: false,
-            underline: false,
-        };
+        let g = &crate::parse::parse("graph { fontname=Courier fontsize=10 }", &[]).unwrap()[0];
+        let font = Font::new(&g.attrs(g.subs[0].attrs));
         let src = "<TABLE BORDER='0' CELLBORDER='1' CELLSPACING='0' CELLPADDING='1'>\
             <TR><TD ROWSPAN='2' PORT='a'>ab<BR/>c</TD><TD>&lt;</TD></TR><TR><TD PORT='b'><X>d</X></TD></TR></TABLE>";
         let mut h = Html::new(src, font);
@@ -388,9 +360,9 @@ mod tests {
         h.place([-13.0, -16.0, 13.0, 16.0]);
         assert_eq!(h.find("a"), Some([-13.0, -16.0, 3.0, 16.0]));
         assert_eq!(h.find("b"), Some([3.0, 0.0, 13.0, 16.0]));
-        for broken in ["<", "<table", "<table><tr><td", "</b>x<font a=", "<table></table>", "a<b>c"]
-        {
-            let mut h = Html::new(broken, font);
+        let broken = ["<", "<table", "<table><tr><td", "</b>x<font a=", "<table></table>", "a<b>c"];
+        for src in broken {
+            let mut h = Html::new(src, font);
             h.place([0.0; 4]);
             h.draw(&mut String::new(), (0.0, 0.0));
         }

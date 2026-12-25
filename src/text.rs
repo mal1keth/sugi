@@ -82,8 +82,8 @@ impl<'g> Font<'g> {
                 | 0x2e80..0xd7a4
                 | 0xf900..0xfb00
                 | 0xfe30..0xfe70
-                | 0xff00..0xff61 => 1000,
-                0x1f300..0x40000 => 1000,
+                | 0xff00..0xff61
+                | 0x1f300..0x40000 => 1000,
                 _ => table[b'n' as usize - 32] as u32,
             })
             .sum();
@@ -91,18 +91,11 @@ impl<'g> Font<'g> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Align {
-    #[default]
-    Center,
-    Left,
-    Right,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub text: String,
-    pub align: Align,
+    /// `l` or `r` if aligned to that side, `n` if centred: the escape that ended it.
+    pub align: char,
 }
 
 /// Lines of one font.
@@ -122,8 +115,8 @@ impl<'g> Text<'g> {
     }
 }
 
-/// What `\N`, `\G` and the like stand for; `None` leaves the letter alone.
-pub type Names<'a> = &'a dyn Fn(char) -> Option<String>;
+/// What `\N`, `\G` and the like stand for; other letters stand for themselves.
+pub type Names<'a> = &'a [(char, &'a str)];
 
 /// Splits a label at `\n`, `\l`, `\r` and newlines, and expands escapes and entities.
 pub fn lines(label: &str, names: Names) -> Vec<Line> {
@@ -132,27 +125,24 @@ pub fn lines(label: &str, names: Names) -> Vec<Line> {
     let mut rest = label;
     while let Some(at) = rest.find(['\\', '\n', '\r', '&']) {
         text.push_str(&rest[..at]);
-        let mut chars = rest[at..].chars();
+        let (special, after) = rest[at..].split_at(1);
+        let mut chars = after.chars();
         let mut end = None;
-        match chars.next() {
-            Some('\\') => match chars.next() {
-                Some('n') => end = Some(Align::Center),
-                Some('l') => end = Some(Align::Left),
-                Some('r') => end = Some(Align::Right),
-                Some(c) => match names(c) {
-                    Some(s) => text.push_str(&s),
+        match special {
+            "\n" => end = Some('n'),
+            "\\" => {
+                let c = chars.next().unwrap_or('\\');
+                match names.iter().find(|n| n.0 == c) {
+                    Some((_, name)) => text.push_str(name),
+                    None if "nlr".contains(c) => end = Some(c),
                     None => text.push(c),
-                },
-                None => text.push('\\'),
-            },
-            Some('\n') => end = Some(Align::Center),
-            Some('&') => match entity(chars.as_str()) {
-                Some((c, len)) => {
-                    text.push(c);
-                    chars = chars.as_str()[len..].chars();
                 }
-                None => text.push('&'),
-            },
+            }
+            "&" => {
+                let (c, len) = entity(after).unwrap_or(('&', 0));
+                text.push(c);
+                chars = after[len..].chars();
+            }
             _ => (),
         }
         rest = chars.as_str();
@@ -162,7 +152,7 @@ pub fn lines(label: &str, names: Names) -> Vec<Line> {
     }
     text.push_str(rest);
     if !text.is_empty() || out.is_empty() {
-        out.push(Line { text, align: Align::Center });
+        out.push(Line { text, align: 'n' });
     }
     out
 }
@@ -173,57 +163,26 @@ pub fn plain(s: &str, names: Names) -> String {
     parts.join("\n")
 }
 
+#[rustfmt::skip]
+const ENTITIES: [(&str, char); 40] = [
+    ("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\''), ("nbsp", '\u{a0}'),
+    ("copy", '©'), ("reg", '®'), ("deg", '°'), ("plusmn", '±'), ("middot", '·'), ("times", '×'),
+    ("laquo", '«'), ("raquo", '»'), ("sect", '§'), ("micro", 'µ'), ("euro", '€'), ("bull", '•'),
+    ("hellip", '…'), ("ndash", '–'), ("mdash", '—'), ("larr", '←'), ("uarr", '↑'), ("rarr", '→'),
+    ("darr", '↓'), ("harr", '↔'), ("rArr", '⇒'), ("le", '≤'), ("ge", '≥'), ("ne", '≠'),
+    ("infin", '∞'), ("alpha", 'α'), ("beta", 'β'), ("gamma", 'γ'), ("delta", 'δ'), ("lambda", 'λ'),
+    ("mu", 'μ'), ("pi", 'π'), ("sigma", 'σ'), ("omega", 'ω'),
+];
+
 /// The character an entity stands for and its length, given the text after `&`.
 fn entity(s: &str) -> Option<(char, usize)> {
-    const NAMED: &[(&str, char)] = &[
-        ("amp", '&'),
-        ("lt", '<'),
-        ("gt", '>'),
-        ("quot", '"'),
-        ("apos", '\''),
-        ("nbsp", '\u{a0}'),
-        ("copy", '©'),
-        ("reg", '®'),
-        ("deg", '°'),
-        ("plusmn", '±'),
-        ("middot", '·'),
-        ("times", '×'),
-        ("laquo", '«'),
-        ("raquo", '»'),
-        ("sect", '§'),
-        ("micro", 'µ'),
-        ("euro", '€'),
-        ("bull", '•'),
-        ("hellip", '…'),
-        ("ndash", '–'),
-        ("mdash", '—'),
-        ("larr", '←'),
-        ("uarr", '↑'),
-        ("rarr", '→'),
-        ("darr", '↓'),
-        ("harr", '↔'),
-        ("rArr", '⇒'),
-        ("le", '≤'),
-        ("ge", '≥'),
-        ("ne", '≠'),
-        ("infin", '∞'),
-        ("alpha", 'α'),
-        ("beta", 'β'),
-        ("gamma", 'γ'),
-        ("delta", 'δ'),
-        ("lambda", 'λ'),
-        ("mu", 'μ'),
-        ("pi", 'π'),
-        ("sigma", 'σ'),
-        ("omega", 'ω'),
-    ];
     let name = &s[..s.bytes().take(12).position(|b| b == b';')?];
     let c = match name.strip_prefix('#') {
         Some(n) => char::from_u32(match n.strip_prefix(['x', 'X']) {
             Some(hex) => u32::from_str_radix(hex, 16).ok()?,
             None => n.parse().ok()?,
         })?,
-        None => NAMED.iter().find(|e| e.0 == name)?.1,
+        None => ENTITIES.iter().find(|e| e.0 == name)?.1,
     };
     Some((c, name.len() + 1))
 }
@@ -234,11 +193,11 @@ mod tests {
 
     #[test]
     fn escapes() {
-        let names = |c| (c == 'N').then(|| "me".into());
-        let got = lines(r"\N&lt;x\\\l&#233;&bogus;\r&", &names);
-        let want = [("me<x\\", Align::Left), ("é&bogus;", Align::Right), ("&", Align::Center)];
+        let names = &[('N', "me")];
+        let got = lines(r"\N&lt;x\\\l&#233;&bogus;\r&", names);
+        let want = [("me<x\\", 'l'), ("é&bogus;", 'r'), ("&", 'n')];
         assert_eq!(got, want.map(|(t, align)| Line { text: t.into(), align }));
-        assert_eq!(lines("", &names).len(), 1);
-        assert_eq!(lines("a\\n", &names).len(), 1);
+        assert_eq!(lines("", names).len(), 1);
+        assert_eq!(lines("a\\n", names).len(), 1);
     }
 }

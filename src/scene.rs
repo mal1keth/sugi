@@ -1,7 +1,7 @@
 //! Turns a parsed graph into layout input, and a layout into output coordinates.
 use crate::{
     html::Html,
-    parse::{Attrs, Graph, K, Val},
+    parse::{Attrs, Edge, Graph, K, Node, Val},
     shape::{Field, Form, Rect, Shape, margin},
     text::{Font, Names, Text},
     types::*,
@@ -16,24 +16,30 @@ pub enum Label<'g> {
 
 impl<'g> Label<'g> {
     /// `None` if empty.
-    pub fn new(v: Option<&'g Val<'g>>, font: Font<'g>, names: Names) -> Option<Label<'g>> {
-        let v = v.filter(|v| !v.text.is_empty())?;
-        if !v.html {
-            return Some(Label::Text(Text::new(&v.text, font, names)));
+    pub fn new(v: &'g Val<'g>, a: &Attrs<'g>, names: Names) -> Option<Label<'g>> {
+        if v.text.is_empty() {
+            return None;
         }
-        let mut h = Html::new(&v.text, font);
-        let (x, y) = (h.size().0 / 2.0, h.size().1 / 2.0);
-        h.place([-x, -y, x, y]);
+        if !v.html {
+            return Some(Label::Text(Text::new(&v.text, Font::new(a), names)));
+        }
+        let mut h = Html::new(&v.text, Font::new(a));
+        h.place(centred(h.size()));
         Some(Label::Html(h))
     }
 
     pub fn size(&self) -> Pt {
         match self {
             Label::Text(t) => t.size,
-            Label::Record(f) => f.size(),
+            Label::Record(f) => f.size,
             Label::Html(h) => h.size(),
         }
     }
+}
+
+fn centred(size: Pt) -> Rect {
+    let (x, y) = (size.0 / 2.0, size.1 / 2.0);
+    [-x, -y, x, y]
 }
 
 pub struct NodeArt<'g> {
@@ -56,93 +62,64 @@ pub struct Scene<'g> {
     pub dir: Dir,
 }
 
-/// `rankdir`. The layout always runs top to bottom.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Dir {
-    TB,
-    BT,
-    LR,
-    RL,
+/// `rankdir`. The layout always runs top to bottom, so points are turned on the way in and out.
+#[derive(Clone, Copy)]
+pub struct Dir {
+    sideways: bool,
+    /// The first rank is at the bottom or on the right.
+    back: bool,
 }
 
 impl Dir {
-    pub fn sideways(self) -> bool {
-        matches!(self, Dir::LR | Dir::RL)
+    /// Trades the axes if ranks run sideways.
+    fn swap(self, (x, y): Pt) -> Pt {
+        if self.sideways { (y, x) } else { (x, y) }
     }
     /// Output vector to layout vector.
-    fn vec_in(self, (x, y): Pt) -> Pt {
-        match self {
-            Dir::TB => (x, y),
-            Dir::BT => (x, -y),
-            Dir::LR => (y, x),
-            Dir::RL => (y, -x),
-        }
-    }
-    fn size_in(self, (w, h): Pt) -> Pt {
-        if self.sideways() { (h, w) } else { (w, h) }
+    fn vec_in(self, p: Pt) -> Pt {
+        let (x, y) = self.swap(p);
+        (x, if self.back { -y } else { y })
     }
     /// Left, top, right, bottom.
-    fn pad_in(self, [l, t, r, b]: [f64; 4]) -> [f64; 4] {
-        match self {
-            Dir::TB => [l, t, r, b],
-            Dir::BT => [l, b, r, t],
-            Dir::LR => [t, l, b, r],
-            Dir::RL => [t, r, b, l],
-        }
-    }
-    /// Layout point to output point; `h` is the height of the layout.
-    fn out(self, h: f64, (x, y): Pt) -> Pt {
-        match self {
-            Dir::TB => (x, y),
-            Dir::BT => (x, h - y),
-            Dir::LR => (y, x),
-            Dir::RL => (h - y, x),
-        }
+    fn pad_in(self, [l, t, r, b]: Rect) -> Rect {
+        let [l, t, r, b] = if self.sideways { [t, l, b, r] } else { [l, t, r, b] };
+        if self.back { [l, b, r, t] } else { [l, t, r, b] }
     }
 }
 
 pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
     let root = g.attrs(g.subs[0].attrs);
-    let dir = match root.get(K::rankdir) {
-        Some("LR") => Dir::LR,
-        Some("RL") => Dir::RL,
-        Some("BT") => Dir::BT,
-        _ => Dir::TB,
-    };
+    let rankdir = root.get(K::rankdir).unwrap_or("TB");
+    let dir =
+        Dir { sideways: matches!(rankdir, "LR" | "RL"), back: matches!(rankdir, "BT" | "RL") };
     let inches = |k, default: f64| root.num(k).unwrap_or(default).clamp(0.0, 1e4) * 72.0;
-    let splines = match root.val(K::splines).map(|v| &*v.text) {
-        Some("" | "none") => Splines::None,
-        Some("line" | "false" | "no") => Splines::Line,
-        Some("polyline") => Splines::Polyline,
-        Some("ortho") => Splines::Ortho,
-        _ => Splines::Curved,
-    };
-    let mut input = Input {
-        nodesep: inches(K::nodesep, 0.25),
-        // Accepts "0.5 equally".
-        ranksep: match root.get(K::ranksep).and_then(|s| s.split_whitespace().next()?.parse().ok())
-        {
-            Some(x) => f64::clamp(x, 0.0, 1e4) * 72.0,
-            None => 36.0,
-        },
-        splines,
-        ..Input::default()
-    };
-
-    let nodes: Vec<_> = (0..g.nodes.len()).map(|n| node(g, n, dir)).collect();
-    input.nodes = nodes.iter().map(|n| dir.size_in(n.size)).collect();
+    let nodes: Vec<_> = g.nodes.iter().map(|n| node(g, n, dir)).collect();
     // Either way up, as `rankdir` may turn the node.
     let corners = [(0.3, 0.4), (0.4, 0.3)].map(|(x, y)| [(x, y), (-x, y), (x, -y), (-x, -y)]);
     let round = |n: &NodeArt| {
         let (w, h) = n.size;
         corners.iter().flatten().all(|c| !n.shape.contains(n.size, (c.0 * w, c.1 * h)))
     };
-    input.round = nodes.iter().map(round).collect();
+    let mut input = Input {
+        nodes: nodes.iter().map(|n| dir.swap(n.size)).collect(),
+        round: nodes.iter().map(round).collect(),
+        nodesep: inches(K::nodesep, 0.25),
+        ranksep: inches(K::ranksep, 0.5),
+        splines: match root.val(K::splines).map(|v| &*v.text) {
+            Some("" | "none") => Splines::None,
+            Some("line" | "false" | "no") => Splines::Line,
+            Some("polyline") => Splines::Polyline,
+            Some("ortho") => Splines::Ortho,
+            _ => Splines::Curved,
+        },
+        ..Input::default()
+    };
     let mut edge_labels = Vec::with_capacity(g.edges.len());
-    for (i, e) in g.edges.iter().enumerate() {
+    for e in &g.edges {
         let a = g.attrs(e.attrs);
-        let text = Label::new(a.val(K::label), Font::new(&a), &edge_names(g, i));
         let int = |k, default: f64| a.num(k).unwrap_or(default).clamp(0.0, 1e6).round() as i64;
+        let label =
+            a.val(K::label).and_then(|v| Label::new(v, &a, &edge_names(g, e, &edge_title(g, e))));
         input.edges.push(EdgeIn {
             tail: e.tail as usize,
             head: e.head as usize,
@@ -151,96 +128,59 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
             constraint: a.flag(K::constraint, true),
             tail_port: port(&nodes[e.tail as usize], a.get(K::tailport), dir).0,
             head_port: port(&nodes[e.head as usize], a.get(K::headport), dir).0,
-            label: text.as_ref().map(|t| dir.size_in((t.size().0 + 2.0, t.size().1 + 2.0))),
+            label: label.as_ref().map(|t| dir.swap((t.size().0 + 2.0, t.size().1 + 2.0))),
         });
-        edge_labels.push(text);
+        edge_labels.push(label);
     }
-
-    let mut scene = Scene {
-        g,
-        input,
-        nodes,
-        edge_labels,
-        clusters: vec![],
-        cluster_names: HashMap::new(),
-        label: None,
-        dir,
-    };
-    scene.label = Label::new(root.val(K::label), Font::new(&root), &sub_names(g, 0));
-    scene.add_subgraphs();
+    let clusters = add_subgraphs(g, dir, &mut input);
+    let mut cluster_names = HashMap::new();
     if root.flag(K::compound, false) {
-        let names = scene.clusters.iter().enumerate().map(|(c, x)| (&*g.subs[x.0].name, c));
-        scene.cluster_names = names.collect();
+        cluster_names.extend(clusters.iter().enumerate().map(|(c, x)| (&*g.subs[x.0].name, c)));
     }
-    scene
+    let label = root.val(K::label).and_then(|v| Label::new(v, &root, &[('G', &g.subs[0].name)]));
+    Scene { g, input, nodes, edge_labels, clusters, cluster_names, label, dir }
 }
 
-pub fn is_cluster(name: &str, a: &Attrs) -> bool {
-    name.starts_with("cluster") || a.flag(K::cluster, false)
-}
-
-/// Escapes for subgraph `s`.
-pub fn sub_names<'g>(g: &'g Graph, s: usize) -> impl Fn(char) -> Option<String> + 'g {
-    move |c| (c == 'G').then(|| g.subs[s].name.to_string())
-}
-
-pub fn node_names<'g>(g: &'g Graph, n: usize) -> impl Fn(char) -> Option<String> + 'g {
-    move |c| match c {
-        'N' => Some(g.nodes[n].name.to_string()),
-        'G' => Some(g.subs[0].name.to_string()),
-        _ => None,
-    }
-}
-
-pub fn edge_names<'g>(g: &'g Graph, e: usize) -> impl Fn(char) -> Option<String> + 'g {
-    let (t, h) = (g.edges[e].tail as usize, g.edges[e].head as usize);
-    move |c| match c {
-        'T' => Some(g.nodes[t].name.to_string()),
-        'H' => Some(g.nodes[h].name.to_string()),
-        'G' => Some(g.subs[0].name.to_string()),
-        'E' => Some(edge_title(g, e)),
-        _ => None,
-    }
-}
-
-pub fn edge_title(g: &Graph, e: usize) -> String {
-    let name = |n: u32| &g.nodes[n as usize].name;
-    let op = if g.directed { "->" } else { "--" };
-    format!("{}{op}{}", name(g.edges[e].tail), name(g.edges[e].head))
-}
-
-fn node<'g>(g: &'g Graph<'g>, n: usize, dir: Dir) -> NodeArt<'g> {
-    let a = g.attrs(g.nodes[n].attrs);
-    let shape = Shape::new(&a);
-    let font = Font::new(&a);
-    let names = node_names(g, n);
+fn node<'g>(g: &'g Graph<'g>, n: &Node, dir: Dir) -> NodeArt<'g> {
     static NAME: Val = Val { text: Cow::Borrowed("\\N"), html: false };
+    let a = g.attrs(n.attrs);
+    let shape = Shape::new(&a);
+    let names = [('N', &*n.name), ('G', &*g.subs[0].name)];
     let val = a.val(K::label).unwrap_or(&NAME);
-    if let (Form::Record | Form::Mrecord, false) = (&shape.form, val.html) {
-        let across = !dir.sideways();
-        if let Some(mut f) = Field::parse(&val.text, font, &names, &a, across) {
-            let size = shape.size(&a, f.size());
-            let (x, y) = (size.0 / 2.0, size.1 / 2.0);
-            f.place([-x, -y, x, y], across);
+    if shape.form == Form::Record && !val.html {
+        let across = !dir.sideways;
+        if let Some(mut f) = Field::parse(&val.text, &a, &names, across) {
+            let size = shape.size(&a, f.size);
+            f.place(centred(size), across);
             return NodeArt { shape, label: Some(Label::Record(f)), size };
         }
     }
-    let label = Label::new(Some(val), font, &names);
+    let label = Label::new(val, &a, &names);
     let size = shape.size(&a, label.as_ref().map_or((0.0, 0.0), Label::size));
     NodeArt { shape, label, size }
+}
+
+pub fn edge_title(g: &Graph, e: &Edge) -> String {
+    let [tail, head] = [e.tail, e.head].map(|n| &*g.nodes[n as usize].name);
+    [tail, if g.directed { "->" } else { "--" }, head].concat()
+}
+
+/// Escapes in the labels of an edge.
+pub fn edge_names<'a>(g: &'a Graph, e: &Edge, title: &'a str) -> [(char, &'a str); 4] {
+    let [tail, head] = [e.tail, e.head].map(|n| &*g.nodes[n as usize].name);
+    [('T', tail), ('H', head), ('G', &g.subs[0].name), ('E', title)]
 }
 
 /// The layout port for `name`, `name:compass` or `compass`, and the area edges end at if it is
 /// smaller than the node.
 pub fn port(node: &NodeArt, spec: Option<&str>, dir: Dir) -> (Port, Option<Rect>) {
     let Some(spec) = spec else { return (Port::default(), None) };
-    let find = |name: &str| match &node.label {
+    let (name, compass) = spec.split_once(':').unwrap_or((spec, ""));
+    let cell = match &node.label {
         Some(Label::Record(f)) => f.find(name),
         Some(Label::Html(h)) => h.find(name),
         _ => None,
     };
-    let (name, compass) = spec.split_once(':').unwrap_or((spec, ""));
-    let cell = find(name);
     let compass = if cell.is_none() && compass.is_empty() { name } else { compass };
     let side: Option<Pt> = match compass {
         "n" => Some((0.0, -1.0)),
@@ -254,10 +194,9 @@ pub fn port(node: &NodeArt, spec: Option<&str>, dir: Dir) -> (Port, Option<Rect>
         _ => None,
     };
     let at = match (cell, side) {
-        (Some(r), _) => {
+        (Some([l, t, r, b]), _) => {
             let (dx, dy) = side.unwrap_or((0.0, 0.0));
-            let (rx, ry) = ((r[2] - r[0]) / 2.0, (r[3] - r[1]) / 2.0);
-            (r[0] + rx * (1.0 + dx), r[1] + ry * (1.0 + dy))
+            (l + (r - l) / 2.0 * (1.0 + dx), t + (b - t) / 2.0 * (1.0 + dy))
         }
         (None, Some(d)) => node.shape.border(node.size, d),
         _ => (0.0, 0.0),
@@ -266,128 +205,105 @@ pub fn port(node: &NodeArt, spec: Option<&str>, dir: Dir) -> (Port, Option<Rect>
     (Port { at: dir.vec_in(at), side }, cell)
 }
 
-impl<'g> Scene<'g> {
-    /// Clusters and `rank=...` sets.
-    fn add_subgraphs(&mut self) {
-        let g = self.g;
-        // Cluster of each subgraph: its own if it is one, else that of its parent.
-        let mut inside: Vec<Option<usize>> = vec![None; g.subs.len()];
-        self.input.cluster_of = vec![None; g.nodes.len()];
-        let mut used = vec![];
-        for (i, sub) in g.subs.iter().enumerate().skip(1) {
-            let a = g.attrs(sub.attrs);
-            let up = inside[sub.parent as usize];
-            inside[i] = up;
-            if !is_cluster(&sub.name, &a) {
-                let kind = match a.get(K::rank) {
-                    Some("same") => RankKind::Same,
-                    Some("min") => RankKind::Min,
-                    Some("source") => RankKind::Source,
-                    Some("max") => RankKind::Max,
-                    Some("sink") => RankKind::Sink,
-                    _ => continue,
-                };
-                let set = sub.nodes.iter().map(|&n| n as usize).collect();
-                self.input.rank_sets.push((kind, set));
-                continue;
-            }
-            let c = self.clusters.len();
-            // The first cluster to claim a node keeps it, except for clusters nested in that one.
-            for &n in &sub.nodes {
-                let owner = &mut self.input.cluster_of[n as usize];
-                if *owner == up {
-                    *owner = Some(c);
-                }
-            }
-            inside[i] = Some(c);
-            let text = Label::new(a.val(K::label), Font::new(&a), &sub_names(g, i));
-            let (mx, my) = margin(&a).map_or((8.0, 8.0), |m| (m.0 / 72.0, m.1 / 72.0));
-            let mut pad = [mx, my, mx, my];
-            let mut min_width = 0.0;
-            if let Some(t) = &text {
-                pad[if a.get(K::labelloc) == Some("b") { 3 } else { 1 }] += t.size().1 + 8.0;
-                if !self.dir.sideways() {
-                    min_width = t.size().0 + 16.0;
-                }
-            }
-            self.clusters.push((i, text));
-            self.input.clusters.push(ClusterIn {
-                parent: up,
-                pad: self.dir.pad_in(pad),
-                min_width,
-            });
-            used.push(false);
+/// Adds clusters and `rank=...` sets to `input`. Returns the subgraph and label of each cluster.
+fn add_subgraphs<'g>(
+    g: &'g Graph<'g>,
+    dir: Dir,
+    input: &mut Input,
+) -> Vec<(usize, Option<Label<'g>>)> {
+    let mut clusters = vec![];
+    // Innermost cluster of each subgraph, which may be the subgraph itself.
+    let mut inside: Vec<Option<usize>> = vec![None; g.subs.len()];
+    input.cluster_of = vec![None; g.nodes.len()];
+    for (i, sub) in g.subs.iter().enumerate().skip(1) {
+        let a = g.attrs(sub.attrs);
+        let up = inside[sub.parent as usize];
+        inside[i] = up;
+        if !sub.name.starts_with("cluster") && !a.flag(K::cluster, false) {
+            let kind = match a.get(K::rank) {
+                Some("same") => RankKind::Same,
+                Some("min") => RankKind::Min,
+                Some("source") => RankKind::Source,
+                Some("max") => RankKind::Max,
+                Some("sink") => RankKind::Sink,
+                _ => continue,
+            };
+            input.rank_sets.push((kind, sub.nodes.iter().map(|&n| n as usize).collect()));
+            continue;
         }
-        self.drop_empty_clusters(used);
+        // The first cluster to claim a node keeps it, except for clusters nested in that one.
+        let c = clusters.len();
+        let mut empty = true;
+        for &n in &sub.nodes {
+            let owner = &mut input.cluster_of[n as usize];
+            if *owner == up {
+                *owner = Some(c);
+                empty = false;
+            }
+        }
+        if empty {
+            continue;
+        }
+        inside[i] = Some(c);
+        let label = a.val(K::label).and_then(|v| Label::new(v, &a, &[('G', &sub.name)]));
+        let (mx, my) = margin(&a).map_or((8.0, 8.0), |m| (m.0 / 72.0, m.1 / 72.0));
+        let mut pad = [mx, my, mx, my];
+        let mut min_width = 0.0;
+        if let Some(t) = &label {
+            pad[if a.get(K::labelloc) == Some("b") { 3 } else { 1 }] += t.size().1 + 8.0;
+            if !dir.sideways {
+                min_width = t.size().0 + 16.0;
+            }
+        }
+        input.clusters.push(ClusterIn { parent: up, pad: dir.pad_in(pad), min_width });
+        clusters.push((i, label));
     }
+    clusters
+}
 
-    fn drop_empty_clusters(&mut self, mut used: Vec<bool>) {
-        self.input.cluster_of.iter().flatten().for_each(|&c| used[c] = true);
-        for c in (0..used.len()).rev() {
-            if let (true, Some(p)) = (used[c], self.input.clusters[c].parent) {
-                used[p] = true;
-            }
-        }
-        let mut next = 0;
-        let index: Vec<usize> = used.iter().map(|&u| (next, next += u as usize).0).collect();
-        let parents = self.input.clusters.iter_mut().map(|c| &mut c.parent);
-        for c in self.input.cluster_of.iter_mut().chain(parents).flatten() {
-            *c = index[*c];
-        }
-        let mut keep = used.iter();
-        self.clusters.retain(|_| *keep.next().unwrap());
-        let mut keep = used.iter();
-        self.input.clusters.retain(|_| *keep.next().unwrap());
-    }
-
-    /// Moves a layout to output coordinates (y down, origin at the top left) and applies `ratio`.
-    /// Returns the size of the drawing including the graph label.
+impl Scene<'_> {
+    /// Moves a layout to output coordinates (y down, origin at the top left), applies `ratio` and
+    /// makes room for the graph label.
     pub fn finish(&self, l: &mut Layout) {
-        let h = l.size.1;
         let root = self.g.attrs(self.g.subs[0].attrs);
-        let (w0, h0) = self.dir.size_in(l.size);
-        let aspect = match root.get(K::ratio) {
+        let depth = l.size.1;
+        let (w, h) = self.dir.swap(l.size);
+        let ratio = match root.get(K::ratio) {
             Some("fill") => limit(&root).map(|(w, h, _)| h / w),
             _ => root.num(K::ratio),
         };
-        let stretch = match aspect {
-            Some(r) if r > 0.0 && w0 > 0.0 && h0 > 0.0 => {
-                let k = r * w0 / h0;
-                if k > 1.0 { (1.0, k) } else { (1.0 / k, 1.0) }
-            }
-            _ => (1.0, 1.0),
-        };
-        let mut size = (w0 * stretch.0, h0 * stretch.1);
+        let mut stretch = (1.0, 1.0);
+        if let Some(r) = ratio.filter(|r| *r > 0.0 && w > 0.0 && h > 0.0) {
+            let k = r * w / h;
+            stretch = (f64::max(1.0, 1.0 / k), f64::max(1.0, k));
+        }
+        l.size = (w * stretch.0, h * stretch.1);
         let mut shift = (0.0, 0.0);
         if let Some(t) = &self.label {
-            shift.0 = ((t.size().0 + 16.0 - size.0) / 2.0).max(0.0);
-            size.0 += 2.0 * shift.0;
+            shift.0 = ((t.size().0 + 16.0 - l.size.0) / 2.0).max(0.0);
+            l.size.0 += 2.0 * shift.0;
+            l.size.1 += t.size().1 + 8.0;
             if root.get(K::labelloc) == Some("t") {
                 shift.1 = t.size().1 + 8.0;
             }
-            size.1 += t.size().1 + 8.0;
         }
-        let out = |p: Pt| {
-            let p = self.dir.out(h, p);
-            (p.0 * stretch.0 + shift.0, p.1 * stretch.1 + shift.1)
+        let out = |p: &mut Pt| {
+            let (x, y) = self.dir.swap((p.0, if self.dir.back { depth - p.1 } else { p.1 }));
+            *p = (x * stretch.0 + shift.0, y * stretch.1 + shift.1);
         };
-        l.nodes.iter_mut().for_each(|p| *p = out(*p));
-        l.edges.iter_mut().flatten().for_each(|p| *p = out(*p));
-        l.labels.iter_mut().flatten().for_each(|p| *p = out(*p));
-        for (a, b) in &mut l.clusters {
-            let (p, q) = (out(*a), out(*b));
-            *a = (p.0.min(q.0), p.1.min(q.1));
-            *b = (p.0.max(q.0), p.1.max(q.1));
+        l.nodes.iter_mut().for_each(out);
+        l.edges.iter_mut().flatten().for_each(out);
+        l.labels.iter_mut().flatten().for_each(out);
+        for (p, q) in &mut l.clusters {
+            out(p);
+            out(q);
+            (*p, *q) = ((p.0.min(q.0), p.1.min(q.1)), (p.0.max(q.0), p.1.max(q.1)));
         }
-        l.size = size;
     }
 }
 
 /// `size` in points and whether it may also enlarge.
 pub fn limit(root: &Attrs) -> Option<(f64, f64, bool)> {
-    let s = root.get(K::size)?;
-    let mut parts = s.trim_end_matches('!').split(',').map(|x| x.trim().parse::<f64>().ok());
-    let w = parts.next()??;
-    let h = parts.next().flatten().unwrap_or(w);
-    (w > 0.0 && h > 0.0).then_some((w * 72.0, h * 72.0, s.ends_with('!')))
+    let (w, h) = root.pair(K::size).filter(|s| s.0 > 0.0 && s.1 > 0.0)?;
+    Some((w * 72.0, h * 72.0, root.get(K::size)?.ends_with('!')))
 }

@@ -11,16 +11,14 @@ pub type Rect = [f64; 4];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Form {
-    /// No outline.
-    Blank,
     Box,
     Ellipse,
-    /// Corners in a unit square centred on the origin.
-    Poly(Vec<Pt>),
+    /// Corners in a unit square centred on the origin, and how much wider than an ellipse the
+    /// polygon must be to hold the same label.
+    Poly(Vec<Pt>, f64),
     Cylinder,
     Note,
     Record,
-    Mrecord,
 }
 
 #[derive(Clone, Debug)]
@@ -28,47 +26,37 @@ pub struct Shape {
     pub form: Form,
     /// Outlines drawn 4 points apart; 0 hides the border.
     pub rings: u32,
-    /// How much wider than an ellipse the shape must be to hold the same label.
-    grow: f64,
     /// Width equals height.
     regular: bool,
 }
 
 /// A polygon with a flat bottom, stretched to the unit square.
-fn ngon(n: u32) -> (Form, f64) {
+fn ngon(n: u32) -> Form {
     let n = n.clamp(3, 100);
     let corner = |k: u32| (PI * (0.5 + (2 * k + 1) as f64 / n as f64)).sin_cos();
-    let points: Vec<Pt> = (0..n).map(corner).map(|(y, x)| (x, y)).collect();
-    (stretch(points), 1.0 / (PI / n as f64).cos())
-}
-
-fn stretch(mut points: Vec<Pt>) -> Form {
-    let mx = points.iter().fold(0.0, |m, p| p.0.abs().max(m)) * 2.0;
-    let my = points.iter().fold(0.0, |m, p| p.1.abs().max(m)) * 2.0;
-    points.iter_mut().for_each(|p| *p = (p.0 / mx, p.1 / my));
-    Form::Poly(points)
+    let mut points: Vec<Pt> = (0..n).map(corner).map(|(y, x)| (x, y)).collect();
+    let (w, h) = points.iter().fold((0f64, 0f64), |m, p| (m.0.max(p.0.abs()), m.1.max(p.1.abs())));
+    points.iter_mut().for_each(|p| *p = (p.0 / (w * 2.0), p.1 / (h * 2.0)));
+    Form::Poly(points, 1.0 / (PI / n as f64).cos())
 }
 
 impl Shape {
     pub fn new(a: &Attrs) -> Shape {
         let name = a.get(K::shape).unwrap_or("ellipse");
-        let quad = |points: [Pt; 4]| (Form::Poly(points.to_vec()), 2f64.sqrt());
-        let (form, grow) = match name.strip_prefix("inv").unwrap_or(name) {
+        let quad = |points: [Pt; 4]| Form::Poly(points.to_vec(), 2f64.sqrt());
+        let mut form = match name.strip_prefix("inv").unwrap_or(name) {
             "ellipse" | "oval" | "circle" | "doublecircle" | "Mcircle" | "egg" | "point" => {
-                (Form::Ellipse, 1.0)
+                Form::Ellipse
             }
-            "none" | "plain" | "plaintext" => (Form::Blank, 0.0),
-            "record" => (Form::Record, 0.0),
-            "Mrecord" => (Form::Mrecord, 0.0),
-            "cylinder" => (Form::Cylinder, 0.0),
-            "note" => (Form::Note, 0.0),
+            "record" | "Mrecord" => Form::Record,
+            "cylinder" => Form::Cylinder,
+            "note" => Form::Note,
             "diamond" | "Mdiamond" => quad([(0.0, -0.5), (0.5, 0.0), (0.0, 0.5), (-0.5, 0.0)]),
             "trapezium" => quad([(-0.29, -0.5), (0.29, -0.5), (0.5, 0.5), (-0.5, 0.5)]),
             "parallelogram" => quad([(-0.3, -0.5), (0.5, -0.5), (0.3, 0.5), (-0.5, 0.5)]),
             "house" => {
-                let points =
-                    vec![(0.0, -0.5), (0.5, -0.15), (0.5, 0.4), (-0.5, 0.4), (-0.5, -0.15)];
-                (Form::Poly(points), 1.236)
+                let points = [(0.0, -0.5), (0.5, -0.15), (0.5, 0.4), (-0.5, 0.4), (-0.5, -0.15)];
+                Form::Poly(points.to_vec(), 1.236)
             }
             "triangle" => ngon(3),
             "pentagon" => ngon(5),
@@ -76,58 +64,55 @@ impl Shape {
             "septagon" => ngon(7),
             "octagon" | "doubleoctagon" | "tripleoctagon" => ngon(8),
             "polygon" => match a.num(K::sides).unwrap_or(4.0) as u32 {
-                4 => (Form::Box, 0.0),
-                0..=2 => (Form::Ellipse, 1.0),
+                4 => Form::Box,
+                0..=2 => Form::Ellipse,
                 n => ngon(n),
             },
-            _ => (Form::Box, 0.0),
+            _ => Form::Box,
         };
-        let mut form = form;
-        if let (true, Form::Poly(points)) = (name.starts_with("inv"), &mut form) {
+        if let (true, Form::Poly(points, _)) = (name.starts_with("inv"), &mut form) {
             points.iter_mut().for_each(|p| p.1 = -p.1);
         }
         let rings = match name {
-            "none" | "plain" | "plaintext" => 0,
-            "doublecircle" | "doubleoctagon" => 2,
-            "tripleoctagon" => 3,
-            _ => 1,
+            "none" | "plain" | "plaintext" => 0.0,
+            "doublecircle" | "doubleoctagon" => 2.0,
+            "tripleoctagon" => 3.0,
+            _ => 1.0,
         };
-        let rings = a.num(K::peripheries).map_or(rings, |n| n.clamp(0.0, 20.0) as u32);
+        let rings = a.num(K::peripheries).unwrap_or(rings).clamp(0.0, 20.0) as u32;
         let regular = ["circle", "doublecircle", "Mcircle", "square", "Msquare", "point"];
         let regular = regular.contains(&name) || a.flag(K::regular, false);
-        Shape { form, rings, grow, regular }
+        Shape { form, rings, regular }
     }
 
     /// Outer size for a label of the given size, without margins.
-    pub fn size(&self, a: &Attrs, label: (f64, f64)) -> Pt {
+    pub fn size(&self, a: &Attrs, label: Pt) -> Pt {
         let inches = |k| a.num(k).map(|x| x.clamp(0.0, 1e5) * 72.0);
-        let (mut w, mut h) = (inches(K::width), inches(K::height));
+        let (width, height) = (inches(K::width), inches(K::height));
+        let given = width.into_iter().chain(height);
+        let mut min = (width.unwrap_or(54.0), height.unwrap_or(36.0));
+        let square = |d: f64| (d, d);
         match a.get(K::shape) {
-            Some("point") => {
-                let d = w.into_iter().chain(h).reduce(f64::min).unwrap_or(3.6);
-                return (d, d);
-            }
+            Some("point") => return square(given.reduce(f64::min).unwrap_or(3.6)),
             Some("plain") => return label,
+            _ if self.regular => min = square(given.reduce(f64::max).unwrap_or(36.0)),
             _ => (),
         }
-        if self.regular {
-            let d = w.into_iter().chain(h).reduce(f64::max).unwrap_or(36.0);
-            (w, h) = (Some(d), Some(d));
-        }
-        let min = (w.unwrap_or(54.0), h.unwrap_or(36.0));
         if a.get(K::fixedsize) == Some("shape") || a.flag(K::fixedsize, false) {
             return min;
         }
-        let (mx, my) = match self.form {
-            // Each field already has its own margin.
-            Form::Record | Form::Mrecord => (0.0, 0.0),
-            _ => margin(a).unwrap_or((8.0, 4.0)),
+        // The fields of a record already have their own margins.
+        let margin = if self.form == Form::Record { (0.0, 0.0) } else { label_margin(a) };
+        let (mut w, mut h) = (label.0 + 2.0 * margin.0, label.1 + 2.0 * margin.1);
+        let grow = match self.form {
+            Form::Ellipse => 1.0,
+            Form::Poly(_, grow) => grow,
+            _ => 0.0,
         };
-        let (mut w, mut h) = (label.0 + 2.0 * mx, label.1 + 2.0 * my);
         if self.form == Form::Cylinder {
             h *= 1.375;
         }
-        if self.grow > 0.0 {
+        if grow > 0.0 {
             // The narrowest ellipse of the minimum height through the label's corners, if any.
             let k = h / min.1;
             if k < 0.7 {
@@ -135,14 +120,11 @@ impl Shape {
             } else {
                 (w, h) = (w * 2f64.sqrt(), h * 2f64.sqrt());
             }
-            (w, h) = (w * self.grow, h * self.grow);
+            (w, h) = (w * grow, h * grow);
         }
         let extra = 8.0 * self.rings.saturating_sub(1) as f64;
         (w, h) = (w.max(min.0) + extra, h.max(min.1) + extra);
-        if self.regular {
-            (w, h) = (w.max(h), w.max(h));
-        }
-        (w, h)
+        if self.regular { (w.max(h), w.max(h)) } else { (w, h) }
     }
 
     /// Whether `p`, relative to the centre, is inside.
@@ -150,7 +132,7 @@ impl Shape {
         let (x, y) = (p.0 / size.0.max(1e-9), p.1 / size.1.max(1e-9));
         match &self.form {
             Form::Ellipse => x * x + y * y < 0.25,
-            Form::Poly(points) => (0..points.len()).all(|i| {
+            Form::Poly(points, _) => (0..points.len()).all(|i| {
                 let (a, b) = (points[i], points[(i + 1) % points.len()]);
                 let turn = (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
                 // Flipped shapes run the other way round; the centre is always inside.
@@ -163,18 +145,19 @@ impl Shape {
     /// Where a ray from the centre leaves the shape.
     pub fn border(&self, size: Pt, dir: Pt) -> Pt {
         let at = |t: f64| (dir.0 * size.0 * t, dir.1 * size.1 * t);
-        let t = bisect(0.0, 1.0, |t| self.contains(size, at(t)));
-        at(t)
+        at(bisect(0.0, 1.0, |t| self.contains(size, at(t))))
     }
 }
 
-/// `margin` in points: one number or `x,y`, in inches.
+/// `margin` in points.
 pub fn margin(a: &Attrs) -> Option<Pt> {
-    let mut parts = a.get(K::margin)?.split(',').map(|s| s.trim().parse::<f64>());
-    let x = parts.next()?.ok().filter(|x| x.is_finite())?.clamp(0.0, 1e5);
-    let y =
-        parts.next().and_then(Result::ok).filter(|y| y.is_finite()).unwrap_or(x).clamp(0.0, 1e5);
-    Some((x * 72.0, y * 72.0))
+    let (x, y) = a.pair(K::margin)?;
+    Some((x.clamp(0.0, 1e5) * 72.0, y.clamp(0.0, 1e5) * 72.0))
+}
+
+/// Room left and right, above and below a node's label.
+fn label_margin(a: &Attrs) -> Pt {
+    margin(a).unwrap_or((8.0, 4.0))
 }
 
 /// The point between `yes` and `no` where `f` turns false.
@@ -186,33 +169,24 @@ fn bisect(mut yes: f64, mut no: f64, f: impl Fn(f64) -> bool) -> f64 {
     (yes + no) / 2.0
 }
 
-fn mix(a: Pt, b: Pt, t: f64) -> Pt {
-    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
-}
-
-/// Splits a cubic at `t`: the point there and the control points of the first part.
+/// Splits a cubic at `t`: the control points of the first part, whose last is the point there.
 fn split(c: &[Pt], t: f64) -> [Pt; 4] {
-    let (a, b, d) = (mix(c[0], c[1], t), mix(c[1], c[2], t), mix(c[2], c[3], t));
-    let (e, f) = (mix(a, b, t), mix(b, d, t));
-    [c[0], a, e, mix(e, f, t)]
+    let mix = |a: Pt, b: Pt| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+    let (a, b, d) = (mix(c[0], c[1]), mix(c[1], c[2]), mix(c[2], c[3]));
+    let (e, f) = (mix(a, b), mix(b, d));
+    [c[0], a, e, mix(e, f)]
 }
 
-/// Cuts one end of the curve where it leaves the area holding that end, if it ever does.
-pub fn clip(curve: &mut Vec<Pt>, start: bool, inside: impl Fn(Pt) -> bool) {
-    if start {
-        curve.reverse();
-        clip(curve, false, inside);
-        return curve.reverse();
-    }
-    if !curve.last().is_some_and(|&p| inside(p)) {
+/// Cuts the end of the curve where it leaves the area holding that end, if it ever does.
+pub fn clip(curve: &mut Vec<Pt>, inside: impl Fn(Pt) -> bool) {
+    if !inside(curve[curve.len() - 1]) {
         return;
     }
     for first in (0..curve.len() - 1).step_by(3).rev() {
         let c = &curve[first..first + 4];
         let within = |t: f64| inside(split(c, t)[3]);
         if let Some(i) = (0..8).rev().find(|&i| !within(i as f64 / 8.0)) {
-            let t = bisect((i + 1) as f64 / 8.0, i as f64 / 8.0, within);
-            let cut = split(c, t);
+            let cut = split(c, bisect((i + 1) as f64 / 8.0, i as f64 / 8.0, within));
             curve.truncate(first);
             curve.extend(cut);
             return;
@@ -220,7 +194,7 @@ pub fn clip(curve: &mut Vec<Pt>, start: bool, inside: impl Fn(Pt) -> bool) {
     }
 }
 
-/// A piece of an arrowhead.
+/// A piece of an arrowhead; the flags tell whether it is filled.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mark {
     Poly(Vec<Pt>, bool),
@@ -228,13 +202,25 @@ pub enum Mark {
     Dot(Pt, f64, bool),
 }
 
-/// An arrow type such as `normal`, `odot` or `teevee`, as (name, filled, side) parts from the tip.
-pub struct Arrow(Vec<(&'static str, bool, char)>);
+/// Name, length and corners (distance from the tip, offset to the side) of a simple arrowhead.
+type Simple = (&'static str, f64, &'static [Pt]);
+const SIMPLE: [Simple; 9] = [
+    ("normal", 10.0, &[(0.0, 0.0), (10.0, 3.5), (10.0, -3.5)]),
+    ("inv", 10.0, &[(10.0, 0.0), (0.0, 3.5), (0.0, -3.5)]),
+    ("vee", 10.0, &[(0.0, 0.0), (10.0, 4.5), (6.0, 0.0), (10.0, -4.5)]),
+    ("crow", 10.0, &[(10.0, 0.0), (0.0, 4.5), (5.0, 0.0), (0.0, -4.5)]),
+    ("diamond", 12.0, &[(0.0, 0.0), (6.0, 4.0), (12.0, 0.0), (6.0, -4.0)]),
+    ("box", 8.0, &[(0.0, 4.0), (8.0, 4.0), (8.0, -4.0), (0.0, -4.0)]),
+    ("tee", 5.0, &[(1.0, 5.0), (3.0, 5.0), (3.0, -5.0), (1.0, -5.0)]),
+    ("dot", 8.0, &[]),
+    ("none", 0.0, &[]),
+];
+
+/// An arrow type such as `normal`, `odot` or `teevee`, as (part, filled, side) from the tip.
+pub struct Arrow(Vec<(&'static Simple, bool, char)>);
 
 impl Arrow {
     pub fn new(spec: &str) -> Arrow {
-        const NAMES: [&str; 9] =
-            ["normal", "inv", "vee", "crow", "diamond", "box", "tee", "dot", "none"];
         let mut rest = match spec {
             "empty" => "onormal",
             "open" => "vee",
@@ -244,43 +230,26 @@ impl Arrow {
             _ => spec,
         };
         let mut parts = vec![];
-        while parts.len() < 4 && !rest.is_empty() {
-            let (mut filled, mut side) = (true, ' ');
-            let mut name = rest;
-            loop {
-                if let Some(n) = NAMES.iter().find(|n| name.starts_with(**n)) {
-                    parts.push((*n, filled, side));
-                    rest = &name[n.len()..];
-                    break;
-                }
-                match name.chars().next() {
-                    Some('o') => filled = false,
-                    Some(c @ ('l' | 'r')) => side = c,
-                    _ => return Arrow(parts),
-                }
-                name = &name[1..];
+        let (mut filled, mut side) = (true, ' ');
+        while parts.len() < 4 {
+            if let Some(part) = SIMPLE.iter().find(|p| rest.starts_with(p.0)) {
+                parts.push((part, filled, side));
+                (filled, side) = (true, ' ');
+                rest = &rest[part.0.len()..];
+                continue;
             }
+            match rest.chars().next() {
+                Some('o') => filled = false,
+                Some(c @ ('l' | 'r')) => side = c,
+                _ => break,
+            }
+            rest = &rest[1..];
         }
         Arrow(parts)
     }
 
-    /// Length and corners (distance from the tip, offset to the side) of one part.
-    fn part(name: &str) -> (f64, &'static [Pt]) {
-        match name {
-            "normal" => (10.0, &[(0.0, 0.0), (10.0, 3.5), (10.0, -3.5)]),
-            "inv" => (10.0, &[(10.0, 0.0), (0.0, 3.5), (0.0, -3.5)]),
-            "vee" => (10.0, &[(0.0, 0.0), (10.0, 4.5), (6.0, 0.0), (10.0, -4.5)]),
-            "crow" => (10.0, &[(10.0, 0.0), (0.0, 4.5), (5.0, 0.0), (0.0, -4.5)]),
-            "diamond" => (12.0, &[(0.0, 0.0), (6.0, 4.0), (12.0, 0.0), (6.0, -4.0)]),
-            "box" => (8.0, &[(0.0, 4.0), (8.0, 4.0), (8.0, -4.0), (0.0, -4.0)]),
-            "tee" => (5.0, &[(1.0, 5.0), (3.0, 5.0), (3.0, -5.0), (1.0, -5.0)]),
-            "dot" => (8.0, &[]),
-            _ => (0.0, &[]),
-        }
-    }
-
     pub fn length(&self) -> f64 {
-        self.0.iter().map(|p| Self::part(p.0).0).sum()
+        self.0.iter().map(|p| p.0.1).sum()
     }
 
     /// Shapes for an arrow ending at `tip`, with the edge arriving from `base`.
@@ -290,7 +259,7 @@ impl Arrow {
         let (dx, dy) = (dx / len * scale, dy / len * scale);
         let mut out = vec![];
         let mut from = 0.0;
-        for &(name, filled, side) in &self.0 {
+        for &(&(name, len, corners), filled, side) in &self.0 {
             let at = |(a, b): Pt| {
                 let b = match side {
                     'l' => b.min(0.0),
@@ -300,7 +269,6 @@ impl Arrow {
                 let a = a + from;
                 (tip.0 + dx * a - dy * b, tip.1 + dy * a + dx * b)
             };
-            let (len, corners) = Self::part(name);
             match name {
                 "dot" => out.push(Mark::Dot(at((4.0, 0.0)), 4.0 * scale, filled)),
                 "tee" | "crow" => out.push(Mark::Line(at((0.0, 0.0)), at((len, 0.0)))),
@@ -316,48 +284,45 @@ impl Arrow {
 }
 
 /// A record label: a leaf with text, or a row or column of fields.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Field<'g> {
     pub text: Option<Text<'g>>,
-    pub port: Option<String>,
+    port: Option<String>,
     pub kids: Vec<Field<'g>>,
+    /// Smallest size.
+    pub size: Pt,
     /// Relative to the node centre, once placed.
     pub rect: Rect,
-    size: Pt,
 }
 
 impl<'g> Field<'g> {
     /// `None` if the braces do not match.
-    pub fn parse(
-        label: &str,
-        font: Font<'g>,
-        names: Names,
-        a: &Attrs,
-        across: bool,
-    ) -> Option<Self> {
-        let pad = margin(a).unwrap_or((8.0, 4.0));
+    pub fn parse(label: &str, a: &Attrs<'g>, names: Names, across: bool) -> Option<Self> {
         let mut chars = label.chars().peekable();
-        let kids = Self::fields(&mut chars, font, names, 0)?;
-        let mut root = Field { text: None, port: None, kids, rect: [0.0; 4], size: (0.0, 0.0) };
-        chars.next().is_none().then(|| {
-            root.measure(pad, across);
-            root
-        })
+        let leaf = |text: &str| {
+            let text = Text::new(text, Font::new(a), names);
+            let (w, h) = label_margin(a);
+            let size = (text.size.0 + 2.0 * w, text.size.1 + 2.0 * h);
+            Field { text: Some(text), size, ..Field::default() }
+        };
+        let root = Self::fields(&mut chars, &leaf, across, 0)?;
+        chars.next().is_none().then_some(root)
     }
 
+    /// Fields up to a `}` or the end, side by side if `across`.
     fn fields(
         s: &mut Peekable<Chars>,
-        font: Font<'g>,
-        names: Names,
+        leaf: &dyn Fn(&str) -> Self,
+        across: bool,
         depth: u32,
-    ) -> Option<Vec<Self>> {
-        let mut out = vec![];
+    ) -> Option<Self> {
+        let mut all = Field::default();
         loop {
-            let (mut text, mut port, mut kids) = (String::new(), None, vec![]);
+            let (mut text, mut port, mut group) = (String::new(), None, None);
             while let Some(c) = s.next_if(|c| !"|}".contains(*c)) {
                 match c {
                     '{' if depth < 100 => {
-                        kids = Self::fields(s, font, names, depth + 1)?;
+                        group = Some(Self::fields(s, leaf, !across, depth + 1)?);
                         s.next_if_eq(&'}')?;
                     }
                     '{' => return None,
@@ -377,34 +342,15 @@ impl<'g> Field<'g> {
                     c => text.push(c),
                 }
             }
-            let text = kids.is_empty().then(|| {
-                Text::new(
-                    text.trim_matches(|c: char| c.is_whitespace() && c != '\u{a0}'),
-                    font,
-                    names,
-                )
-            });
-            out.push(Field { text, port, kids, rect: [0.0; 4], size: (0.0, 0.0) });
+            let blank = |c: char| c.is_whitespace() && c != '\u{a0}';
+            let field = group.unwrap_or_else(|| leaf(text.trim_matches(blank)));
+            let ((w, h), (kw, kh)) = (all.size, field.size);
+            all.size = if across { (w + kw, h.max(kh)) } else { (w.max(kw), h + kh) };
+            all.kids.push(Field { port, ..field });
             if s.next_if_eq(&'|').is_none() {
-                return Some(out);
+                return Some(all);
             }
         }
-    }
-
-    fn measure(&mut self, pad: Pt, across: bool) -> Pt {
-        self.size = match &self.text {
-            Some(t) => (t.size.0 + 2.0 * pad.0, t.size.1 + 2.0 * pad.1),
-            None => {
-                self.kids.iter_mut().map(|k| k.measure(pad, !across)).fold((0.0, 0.0), |s, k| {
-                    if across { (s.0 + k.0, k.1.max(s.1)) } else { (k.0.max(s.0), s.1 + k.1) }
-                })
-            }
-        };
-        self.size
-    }
-
-    pub fn size(&self) -> Pt {
-        self.size
     }
 
     /// Fills `rect`, sharing spare room equally among the fields.
@@ -440,12 +386,12 @@ mod tests {
 
     #[test]
     fn records() {
-        let g = &parse("graph { a [margin=0] }", &[]).unwrap()[0];
+        let src = "graph { a [margin=0 fontname=Courier fontsize=10] }";
+        let g = &parse(src, &[]).unwrap()[0];
         let a = g.attrs(g.nodes[0].attrs);
-        let font = Font { name: "Courier", size: 10.0, ..Font::new(&a) };
-        let field = |s| Field::parse(s, font, &|_| None, &a, true);
+        let field = |s| Field::parse(s, &a, &[], true);
         let mut f = field(r"<a>x\|y | {<b> 1|{2|<c>\{}}").unwrap();
-        assert_eq!(f.size(), (30.0, 24.0));
+        assert_eq!(f.size, (30.0, 24.0));
         f.place([0.0, 0.0, 34.0, 24.0], true);
         assert_eq!(f.find("a"), Some([0.0, 0.0, 20.0, 24.0]));
         assert_eq!(f.find("b"), Some([20.0, 0.0, 34.0, 12.0]));
@@ -456,11 +402,10 @@ mod tests {
     #[test]
     fn clipping() {
         let mut c = vec![(0.0, 0.0), (0.0, 30.0), (0.0, 60.0), (0.0, 90.0)];
-        clip(&mut c, false, |p| p.1 > 60.0);
-        clip(&mut c, true, |p| p.1 < 15.0);
-        assert!((c[0].1 - 15.0).abs() < 0.1 && (c[3].1 - 60.0).abs() < 0.1);
+        clip(&mut c, |p| p.1 > 60.0);
+        assert!(c[0].1 == 0.0 && (c[3].1 - 60.0).abs() < 0.1);
         let before = c.clone();
-        clip(&mut c, false, |_| true);
+        clip(&mut c, |_| true);
         assert_eq!(c, before);
     }
 

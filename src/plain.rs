@@ -17,14 +17,9 @@ fn num(out: &mut String, x: f64) {
 fn id(out: &mut String, s: &str) {
     if bare(s) {
         out.push_str(s);
-        return;
+    } else {
+        let _ = write!(out, "\"{}\"", s.replace('"', "\\\""));
     }
-    out.push('"');
-    for (i, part) in s.split('"').enumerate() {
-        out.push_str(if i > 0 { "\\\"" } else { "" });
-        out.push_str(part);
-    }
-    out.push('"');
 }
 
 fn value(out: &mut String, v: &Val) {
@@ -89,40 +84,47 @@ pub fn plain(s: &Scene, l: &Layout, out: &mut String) {
 /// DOT again, with positions added.
 pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
     let g = s.g;
-    let point = |p: Pt| {
+    let show = |x: f64| {
         let mut t = String::new();
-        num(&mut t, p.0);
-        t.push(',');
-        num(&mut t, l.size.1 - p.1);
+        num(&mut t, x);
         t
     };
+    let point = |p: Pt| show(p.0) + "," + &show(l.size.1 - p.1);
+    let bb = |p: Pt, q: Pt| ("bb", point((p.0, q.1)) + "," + &point((q.0, p.1)));
     out.push_str(if g.strict { "strict " } else { "" });
-    out.push_str(if g.directed { "digraph " } else { "graph " });
-    if !g.subs[0].name.is_empty() {
-        id(out, &g.subs[0].name);
-        out.push(' ');
-    }
-    out.push_str("{\n\tgraph");
-    attrs(out, g, g.subs[0].attrs, &[("bb", format!("0,0,{}", point((l.size.0, 0.0))))]);
-    for (i, n) in g.nodes.iter().enumerate() {
+    open(out, g, 0, if g.directed { "digraph" } else { "graph" }, &[bb((0.0, 0.0), l.size)]);
+    for (n, (art, &at)) in g.nodes.iter().zip(s.nodes.iter().zip(&l.nodes)) {
         out.push('\t');
         id(out, &n.name);
-        let (w, h) = s.nodes[i].size;
-        let inches = |x: f64| {
-            let mut t = String::new();
-            num(&mut t, x / 72.0);
-            t
-        };
-        let new = [("height", inches(h)), ("pos", point(l.nodes[i])), ("width", inches(w))];
+        let (w, h) = art.size;
+        let new = [("height", show(h / 72.0)), ("pos", point(at)), ("width", show(w / 72.0))];
         attrs(out, g, n.attrs, &new);
     }
-    let mut boxes = vec![None; g.subs.len()];
-    for ((sub, _), b) in s.clusters.iter().zip(&l.clusters) {
-        boxes[*sub] = Some(b);
+
+    // Subgraphs nested as in the source; an index past the end closes one.
+    let mut kids = vec![vec![]; g.subs.len()];
+    for (i, sub) in g.subs.iter().enumerate().skip(1).rev() {
+        kids[sub.parent as usize].push(i);
     }
-    subgraphs(g, out, |i| {
-        boxes[i].map(|(p, q)| format!("{},{}", point((p.0, q.1)), point((q.0, p.1))))
-    });
+    let mut todo = kids[0].clone();
+    while let Some(i) = todo.pop() {
+        let Some(sub) = g.subs.get(i) else {
+            out.push_str("\t}\n");
+            continue;
+        };
+        let cluster = s.clusters.binary_search_by_key(&i, |c| c.0).ok();
+        let new: Vec<_> =
+            cluster.map(|c| bb(l.clusters[c].0, l.clusters[c].1)).into_iter().collect();
+        open(out, g, i, "\tsubgraph", &new);
+        for &n in &sub.nodes {
+            out.push('\t');
+            id(out, &g.nodes[n as usize].name);
+            out.push_str(";\n");
+        }
+        todo.push(usize::MAX);
+        todo.extend(&kids[i]);
+    }
+
     for (i, e) in g.edges.iter().enumerate() {
         out.push('\t');
         id(out, &g.nodes[e.tail as usize].name);
@@ -130,17 +132,15 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
         id(out, &g.nodes[e.head as usize].name);
         let mut new = vec![];
         if let Some(d) = edge(s, l, i, &g.attrs(e.attrs)) {
-            let mut pos = String::new();
-            for (mark, tip, end) in
-                [('s', d.ends.0.0, d.points[0]), ('e', d.ends.1.0, d.points[d.points.len() - 1])]
-            {
-                if tip != end {
-                    let _ = write!(pos, "{mark},{} ", point(tip));
-                }
+            let mut pos: Vec<_> = d.points.iter().map(|&p| point(p)).collect();
+            let [tail, head] = d.ends.map(|e| e.0);
+            if head != d.points[d.points.len() - 1] {
+                pos.insert(0, "e,".to_string() + &point(head));
             }
-            pos.extend(d.points.iter().map(|&p| point(p) + " "));
-            pos.pop();
-            new.push(("pos", pos));
+            if tail != d.points[0] {
+                pos.insert(0, "s,".to_string() + &point(tail));
+            }
+            new.push(("pos", pos.join(" ")));
         }
         if let Some(p) = l.labels[i] {
             new.push(("lp", point(p)));
@@ -150,35 +150,16 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
     out.push_str("}\n");
 }
 
-/// Subgraphs nested as in the source, listing their nodes by name.
-fn subgraphs(g: &Graph, out: &mut String, bb: impl Fn(usize) -> Option<String>) {
-    let mut kids = vec![vec![]; g.subs.len()];
-    for (i, s) in g.subs.iter().enumerate().skip(1).rev() {
-        kids[s.parent as usize].push(i);
+/// The start of a graph or subgraph.
+fn open(out: &mut String, g: &Graph, sub: usize, kind: &str, new: &[(&str, String)]) {
+    let sub = &g.subs[sub];
+    let _ = write!(out, "{kind} ");
+    if !sub.name.is_empty() {
+        id(out, &sub.name);
+        out.push(' ');
     }
-    let mut todo = kids[0].clone();
-    // An index past the end closes a subgraph.
-    while let Some(i) = todo.pop() {
-        let Some(s) = g.subs.get(i) else {
-            out.push_str("\t}\n");
-            continue;
-        };
-        out.push_str("\tsubgraph ");
-        if !s.name.is_empty() {
-            id(out, &s.name);
-            out.push(' ');
-        }
-        out.push_str("{\n\tgraph");
-        let new: Vec<_> = bb(i).map(|b| ("bb", b)).into_iter().collect();
-        attrs(out, g, s.attrs, &new);
-        for &n in &s.nodes {
-            out.push('\t');
-            id(out, &g.nodes[n as usize].name);
-            out.push_str(";\n");
-        }
-        todo.push(usize::MAX);
-        todo.extend(&kids[i]);
-    }
+    out.push_str("{\n\tgraph");
+    attrs(out, g, sub.attrs, new);
 }
 
 /// ` [a=b, ...];`, with `new` values taking the place of old ones.
