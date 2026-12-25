@@ -16,6 +16,7 @@ import math
 import os
 import re
 import resource
+import statistics
 import subprocess
 import sys
 import time
@@ -63,7 +64,8 @@ def score(path):
 
 
 def sized(graph, ref, copy):
-    """Writes the graph with Graphviz's node sizes, so that font differences do not count."""
+    """Writes the graph with Graphviz's node sizes, so that font differences do not count.
+    Returns the median node height."""
     node = re.compile(rb'^node ("(?:[^"\\]|\\.)*"|\S+) \S+ \S+ (\S+) (\S+)', re.M | re.S)
     with open(graph, "rb") as f, open(ref, "rb") as r, open(copy, "wb") as c:
         text, sizes = f.read(), {m[1]: (m[2], m[3]) for m in node.finditer(r.read())}
@@ -72,6 +74,7 @@ def sized(graph, ref, copy):
         for name, (w, h) in sizes.items():
             c.write(b"%s [width=%s, height=%s, fixedsize=true]\n" % (name, w, h))
         c.write(text[end:])
+    return statistics.median(float(h) for _, h in sizes.values())
 
 
 def ref_times():
@@ -103,7 +106,7 @@ def main():
     subprocess.run(["cargo", "build", "-q", "-j1", "--release", "--bins", "--example", "score"],
                    cwd=REPO, check=True)
     times = ref_times()
-    rows, losses = [], []
+    rows, losses, blurred = [], [], []
     print(f"{'graph':26}{'s':>8}{'MB':>6}{'ref s':>8}{'speedup':>9}{'crossings':>10}"
           f"{'length':>8}{'area':>7}{'bends':>7}{'hits':>12}")
     for graph in sorted(graphs, key=os.path.getsize):
@@ -131,12 +134,17 @@ def main():
                 ref_user = min(ref_user, run(REF, graph, again)[0]) if ref_user < 5 else ref_user
         good = ok
         if ok and ref_ok:  # time the graph as it is, but judge a drawing with equal node sizes
-            sized(graph, ref, f"{OUT}/sized.gv")
+            height = sized(graph, ref, f"{OUT}/sized.gv")
             good = run(BIN, f"{OUT}/sized.gv", out)[3]
         ours, theirs = score(out) if good else None, score(ref) if ref_ok else None
         row = {"graph": name, "ok": good, "user": user, "mb": mb, "ref_user": ref_user,
                "ref_ok": ref_ok, "speedup": ref_user / max(user, 0.001) if ok and ref_user else None}
         both = ours and theirs
+        if both:  # Graphviz prints five digits, too few to judge a very large drawing
+            step = 10 ** (math.floor(math.log10(max(theirs["width"], theirs["height"]))) - 4)
+            if step > 0.05 * height:
+                both = False
+                blurred.append(f"{name} (rounded to {step:g} in, nodes {height:g} in high)")
         for m in ours or theirs or {}:
             row[m], row["ref_" + m] = ours and ours[m], theirs and theirs[m]
         for m in METRICS if both else []:
@@ -156,15 +164,14 @@ def main():
             if ours[m] > theirs[m] * 1.05 and ours[m] - theirs[m] >= floor:
                 losses.append((name, f"{m} {ours[m]:.0f}/{theirs[m]:.0f}"))
 
-    def mean(key, keep=lambda r: True):
-        logs = [math.log(r[key]) for r in rows if r.get(key) and keep(r)]
-        return f"{math.exp(sum(logs) / len(logs)):.2f} ({len(logs)})" if logs else "-"
-    print("\nGeometric means, ours / Graphviz (graphs counted):")
-    print("speedup", mean("speedup", lambda r: r["ref_ok"]), end="")
-    print("".join(f"  {m} {mean('x_' + m)}" for m in METRICS))
-    capped = [r["graph"] for r in rows if r["ok"] and r["ref_user"] and not r["ref_ok"]]
-    print(f"Only ours finished: {len(capped)}  {' '.join(capped)}")
-    print("speedup counting those at the time Graphviz was stopped: over", mean("speedup"))
+    print(f"\nGeometric means, ours / Graphviz, of {len(rows)} graphs (number compared):")
+    for key in ["speedup"] + ["x_" + m for m in METRICS]:
+        logs = [math.log(r[key]) for r in rows if r["ok"] and r["ref_ok"] and key in r]
+        mean = f"{math.exp(sum(logs) / len(logs)):.2f}" if logs else "-"
+        print(f"  {key.removeprefix('x_'):15}{mean:>7} ({len(logs)})")
+    waiting = [r["graph"] for r in rows if not r["ref_ok"]]
+    print(f"Not compared, no complete Graphviz drawing: {len(waiting)}  {' '.join(waiting)}")
+    print(f"Quality not compared, Graphviz's output is too coarse: {', '.join(blurred) or 'none'}")
     print("\nLosses over 5% (ours/Graphviz):")
     for name in dict.fromkeys(n for n, _ in losses):
         print(f"{name:26}{', '.join(what for n, what in losses if n == name)}")
