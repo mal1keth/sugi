@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Times this repo's dot, scores its drawings and compares both with Graphviz.
+
+usage: run.py [--ref] [graph.gv ...]      (default: every graph in the data directory)
+
+--ref first makes missing Graphviz results, one at a time. Environment:
+DOT_BENCH  data directory, see fetch.sh (~/dot-bench); Graphviz results are kept in its ref/
+DOT_REF    Graphviz dot ($DOT_BENCH/gv/bin/dot if there, else dot)
+DOT_BIN    binary to test (target/release/dot, built first)
+DOT_CAP    CPU seconds allowed per run (120); memory is capped at 2 GB
+"""
+import glob
+import math
+import os
+import resource
+import subprocess
+import sys
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.environ.get("DOT_BENCH", os.path.expanduser("~/dot-bench"))
+LOCAL = f"{DATA}/gv/bin/dot"
+REF = os.environ.get("DOT_REF", LOCAL if os.path.exists(LOCAL) else "dot")
+BIN = os.environ.get("DOT_BIN", f"{REPO}/target/release/dot")
+CAP = int(os.environ.get("DOT_CAP", 120))
+OUT = f"{REPO}/target/bench"
+# What must not grow. Small counts are noisy, so a loss also needs a difference of `floor`.
+METRICS = {"crossings": 5, "edge_len": 1, "area": 1, "bends": 5, "node_overlaps": 1,
+           "edge_node_hits": 3, "up_edges": 3}
+
+
+def run(binary, graph, out):
+    """User seconds, wall seconds, peak MB and whether it worked."""
+    def limit():
+        resource.setrlimit(resource.RLIMIT_CPU, (CAP, CAP))
+        resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+    start = time.monotonic()
+    p = subprocess.Popen([binary, "-Tplain", graph, "-o", out], stderr=subprocess.DEVNULL,
+                         preexec_fn=limit)
+    _, status, use = os.wait4(p.pid, 0)
+    p.returncode = status
+    done = status == 0 and os.path.exists(out) and os.path.getsize(out) > 0
+    return use.ru_utime, time.monotonic() - start, use.ru_maxrss / 1024, done
+
+
+def score(path):
+    """Metric name to number; None if there is no drawing."""
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    text = subprocess.run([f"{REPO}/target/release/examples/score", "-H", path],
+                          capture_output=True, text=True, check=True).stdout
+    head, line = (row.split("\t")[1:] for row in text.splitlines())
+    return {k: float(v.lstrip("~")) for k, v in zip(head, line)}
+
+
+def ref_times():
+    times = {}
+    path = f"{DATA}/ref/times.tsv"
+    for line in open(path) if os.path.exists(path) else []:
+        name, *rest = line.rstrip("\n").split("\t")
+        if len(rest) == 2:
+            times[name] = (float(rest[0].split()[0]), rest[1] == "ok")
+    return times
+
+
+def ratio(a, b):
+    """Counts may be zero, so compare one more than each."""
+    return (a + 1) / (b + 1)
+
+
+def show(v, digits=2):
+    return "-" if v is None else f"{v:.{digits}f}"
+
+
+def main():
+    args = sys.argv[1:]
+    make_ref = "--ref" in args
+    graphs = [a for a in args if a != "--ref"]
+    graphs = graphs or glob.glob(f"{DATA}/graphs/*.gv") + glob.glob(f"{DATA}/gen/*.gv")
+    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(f"{DATA}/ref", exist_ok=True)
+    subprocess.run(["cargo", "build", "-q", "-j2", "--release", "--bins", "--example", "score"],
+                   cwd=REPO, check=True)
+    times = ref_times()
+    rows, losses = [], []
+    print(f"{'graph':26}{'s':>8}{'MB':>6}{'ref s':>8}{'speedup':>9}{'crossings':>10}"
+          f"{'length':>8}{'area':>7}{'bends':>7}{'hits':>12}")
+    for graph in sorted(graphs, key=os.path.getsize):
+        name = os.path.basename(graph).removesuffix(".gv").removeprefix("dot_performance_")
+        if os.path.dirname(graph).endswith("/gen"):
+            name = "gen_" + name
+        ref = f"{DATA}/ref/{name}.plain"
+        if make_ref and name not in times:
+            user, wall, _, ok = run(REF, graph, ref)
+            times[name] = (user, ok)
+            with open(f"{DATA}/ref/times.tsv", "a") as f:
+                f.write(f"{name}\t{user:.3f} {wall:.3f}\t{'ok' if ok else 'FAIL'}\n")
+        out = f"{OUT}/{name}.plain"
+        if os.path.exists(out):
+            os.remove(out)
+        user, _, mb, ok = run(BIN, graph, out)
+        ref_user, ref_ok = times.get(name, (None, False))
+        ours, theirs = score(out) if ok else None, score(ref) if ref_ok else None
+        row = {"graph": name, "ok": ok, "user": user, "mb": mb, "ref_user": ref_user,
+               "ref_ok": ref_ok, "speedup": ref_user / max(user, 0.001) if ok and ref_user else None}
+        both = ours and theirs
+        for m in ours or theirs or {}:
+            row[m], row["ref_" + m] = ours and ours[m], theirs and theirs[m]
+        for m in METRICS if both else []:
+            row["x_" + m] = ratio(ours[m], theirs[m])
+        rows.append(row)
+        hits = f"{row['edge_node_hits']:.0f}/{row['ref_edge_node_hits']:.0f}" if both else "-"
+        slow = "" if ref_ok or not ref_user else ">"
+        print(f"{name:26}{show(user) if ok else 'FAIL':>8}{mb:6.0f}{slow + show(ref_user):>8}"
+              f"{slow + show(row['speedup'], 1):>9}{show(row.get('x_crossings')):>10}"
+              f"{show(row.get('x_edge_len')):>8}{show(row.get('x_area')):>7}"
+              f"{show(row.get('x_bends')):>7}{hits:>12}", flush=True)
+        if not ok:
+            losses.append((name, "failed"))
+        elif ref_ok and user > ref_user * 1.05:
+            losses.append((name, f"time {user:.2f}/{ref_user:.2f}"))
+        for m, floor in METRICS.items() if both else []:
+            if ours[m] > theirs[m] * 1.05 and ours[m] - theirs[m] >= floor:
+                losses.append((name, f"{m} {ours[m]:.0f}/{theirs[m]:.0f}"))
+
+    def mean(key, keep=lambda r: True):
+        logs = [math.log(r[key]) for r in rows if r.get(key) and keep(r)]
+        return f"{math.exp(sum(logs) / len(logs)):.2f} ({len(logs)})" if logs else "-"
+    print("\nGeometric means, ours / Graphviz (graphs counted):")
+    print("speedup", mean("speedup", lambda r: r["ref_ok"]), end="")
+    print("".join(f"  {m} {mean('x_' + m)}" for m in METRICS))
+    capped = [r["graph"] for r in rows if r["ok"] and r["ref_user"] and not r["ref_ok"]]
+    print(f"Only ours finished: {len(capped)}  {' '.join(capped)}")
+    print("speedup counting those at the time Graphviz was stopped: over", mean("speedup"))
+    print("\nLosses over 5% (ours/Graphviz):")
+    for name in dict.fromkeys(n for n, _ in losses):
+        print(f"{name:26}{', '.join(what for n, what in losses if n == name)}")
+
+    keys = list(dict.fromkeys(k for r in rows for k in r))
+    with open(f"{REPO}/bench/results.tsv", "w") as f:
+        print(*keys, sep="\t", file=f)
+        for r in rows:
+            print(*("" if r.get(k) is None else r[k] for k in keys), sep="\t", file=f)
+
+
+main()
