@@ -264,16 +264,17 @@ impl Router<'_> {
             w if w < BORDER && w as usize != v => x[k] - edge(k, w),
             _ => gap[k],
         });
-        // Round neighbours end in two steps, others in one.
-        let mut corner = by.map(|w| w < BORDER && view.round[w as usize]);
-        let top = |w: u32, corner: bool| match w {
-            OPEN | BORDER => f64::INFINITY,
-            w if corner => view.tall[w as usize] * 0.8,
-            w => view.tall[w as usize] + CLEAR,
+        // Round neighbours end in three steps, others in one: the number still to come.
+        let steps = |w: u32| if w < BORDER && view.round[w as usize] { 2 } else { 0 };
+        let mut corner = by.map(steps);
+        let top = |w: u32, corner: i32| match (w, corner) {
+            (OPEN | BORDER, _) => f64::INFINITY,
+            (w, 0) => view.tall[w as usize] + CLEAR,
+            (w, c) => view.tall[w as usize] * (1.0 - 0.2 * f64::from(c)),
         };
         let first = self.gates.len();
         let mut below = 0.0;
-        for more in (0..6).rev() {
+        for more in (0..8).rev() {
             let height = top(by[0], corner[0]).min(top(by[1], corner[1])).min(band);
             let height = if more > 0 { height } else { band };
             let (left, right) = (x[0] + step * i as f64, x[1] - step * (n - 1 - i) as f64);
@@ -296,13 +297,13 @@ impl Router<'_> {
             below = height;
             for k in 0..2 {
                 while top(by[k], corner[k]) <= height {
-                    if corner[k] {
-                        corner[k] = false;
-                        x[k] += [-0.4, 0.4][k] * self.size(by[k]).0 / 2.0;
+                    if corner[k] > 0 {
+                        corner[k] -= 1;
+                        x[k] += [-0.2, 0.2][k] * self.size(by[k]).0 / 2.0;
                         continue;
                     }
                     by[k] = view.taller[k][by[k] as usize];
-                    corner[k] = by[k] < BORDER && view.round[by[k] as usize];
+                    corner[k] = steps(by[k]);
                     x[k] = match by[k] {
                         OPEN => [f64::NEG_INFINITY, f64::INFINITY][k],
                         BORDER => x[k],
