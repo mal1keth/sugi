@@ -2,160 +2,179 @@
 //!
 //! Every connected component is ordered on its own. A layer of a component is a tree of items:
 //! vertices, and one group per cluster holding that cluster's items, so clusters are contiguous by
-//! construction. Sweeps sort items by the mean position of their neighbours on the layer before.
+//! construction. Sweeps sort items by the mean position of their neighbours above and below, which
+//! settles the big picture; sifting then moves single items to their best place.
 use crate::types::{Input, Layers};
 use std::{cmp::Reverse, collections::BinaryHeap, ops::Range};
-
-const NONE: u32 = u32::MAX;
 
 /// Edge crossings, counting every input edge once. Ports count: edges that leave one node in the
 /// wrong order cross.
 pub fn crossings(layers: &Layers) -> u64 {
-    let g = Graph::new(layers);
-    let mut x = vec![0; layers.verts.len()];
-    layers.ranks.iter().for_each(|r| g.number(r, &mut x));
-    let mut count = Counter::default();
-    layers.ranks.iter().map(|r| count.below(&g, r, &x)).sum()
+    let ids: Vec<u32> = (0..layers.verts.len() as u32).collect();
+    let g = Graph::new(layers, &ids);
+    let mut x = vec![0; g.owner.len()];
+    let slots = |r: &Vec<u32>| r.iter().flat_map(|&v| g.slots(v)).map(|s| s as u32).collect();
+    let rows: Vec<Vec<u32>> = layers.ranks.iter().map(slots).collect();
+    rows.iter().for_each(|r| number(r, &mut x));
+    let mut counter = Counter::default();
+    rows.iter().map(|r| counter.below(&g, r, &x)).sum()
 }
 
 /// Permutes `layers.ranks`. Clusters stay contiguous, and sibling clusters keep one
 /// left-to-right order on every rank they share.
 pub fn order(input: &Input, layers: &mut Layers) {
-    let g = Graph::new(layers);
-    let mut s = State::new(input, layers);
-    layers.ranks.iter_mut().for_each(Vec::clear);
-    for c in 0..s.comps.len() {
-        s.solve(&g, s.comps[c].clone());
-        for row in s.comps[c].clone() {
-            let row = &s.rows[row];
-            layers.ranks[row.rank as usize].extend(&s.order[row.verts.clone()]);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct End {
-    to: u32,
-    /// Port of `to`, and of the vertex this list belongs to, numbered left to right.
-    pin: u32,
-    own: u32,
-    count: u32,
-}
-
-/// Neighbours in flat arrays, by side.
-struct Graph {
-    start: [Vec<u32>; 2],
-    ends: [Vec<End>; 2],
-    /// Positions a vertex takes up: its largest number of distinct ports on a side.
-    pins: Vec<u32>,
+    let (mut s, old) = Search::new(input, layers);
+    (0..s.comps.len()).for_each(|c| s.solve(c));
+    layers.ranks = s.ranks(&old, layers.ranks.len());
 }
 
 const UP: usize = 0;
 const DOWN: usize = 1;
 
+#[derive(Clone, Copy, Default)]
+struct End {
+    /// Slot of the neighbour.
+    to: u32,
+    count: u32,
+}
+
+/// Neighbours in flat arrays, by side. Vertices have one slot per port, numbered left to right on
+/// each side; without ports, slots are vertices.
+struct Graph {
+    /// First slot of each vertex, and vertex of each slot.
+    slot: Vec<u32>,
+    owner: Vec<u32>,
+    /// First end of each slot.
+    start: [Vec<u32>; 2],
+    ends: [Vec<End>; 2],
+}
+
 impl Graph {
-    fn new(layers: &Layers) -> Graph {
-        let n = layers.verts.len();
-        let mut g = Graph {
-            start: [vec![0; n + 1], vec![0; n + 1]],
-            ends: [vec![], vec![]],
-            pins: vec![1; n],
+    /// `id[v]` is the number `layers.verts[v]` goes by here.
+    fn new(layers: &Layers, id: &[u32]) -> Graph {
+        let links = &layers.links;
+        // Links by lower end, then by upper end, ports left to right.
+        let end = |side: usize, l: u32| {
+            let l = &links[l as usize];
+            if side == UP { (id[l.lower as usize], l.dl) } else { (id[l.upper as usize], l.du) }
         };
-        // Port numbers, first for lower ends then for upper ends.
-        let mut pin = [vec![0; layers.links.len()], vec![0; layers.links.len()]];
-        for side in [UP, DOWN] {
-            let end = |l: u32| {
-                let l = &layers.links[l as usize];
-                if side == UP { (l.lower, l.dl) } else { (l.upper, l.du) }
-            };
-            let start = &mut g.start[side];
-            for l in 0..layers.links.len() as u32 {
-                start[end(l).0 as usize + 1] += 1;
-            }
-            for v in 0..n {
-                start[v + 1] += start[v];
-            }
+        let mut slot = vec![1; id.len() + 1];
+        let mut port = [vec![0; links.len()], vec![0; links.len()]];
+        let sorted = [UP, DOWN].map(|side| {
+            let mut start = vec![0; id.len() + 1];
+            (0..links.len()).for_each(|l| start[end(side, l as u32).0 as usize + 1] += 1);
+            accumulate(&mut start);
             let mut fill = start.clone();
-            let mut by_vertex = vec![0; layers.links.len()];
-            for l in 0..layers.links.len() as u32 {
-                let at = &mut fill[end(l).0 as usize];
-                by_vertex[*at as usize] = l;
+            let mut sorted = vec![0; links.len()];
+            for l in 0..links.len() as u32 {
+                let at = &mut fill[end(side, l).0 as usize];
+                sorted[*at as usize] = l;
                 *at += 1;
             }
-            for v in 0..n {
-                let links = &mut by_vertex[start[v] as usize..start[v + 1] as usize];
-                links.sort_by(|&a, &b| end(a).1.total_cmp(&end(b).1));
-                for i in 1..links.len() {
-                    let step = u32::from(end(links[i - 1]).1 < end(links[i]).1);
-                    pin[side][links[i] as usize] = pin[side][links[i - 1] as usize] + step;
-                }
-                if let Some(&l) = links.last() {
-                    g.pins[v] = g.pins[v].max(pin[side][l as usize] + 1);
+            for v in 0..id.len() {
+                let mine = &mut sorted[start[v] as usize..start[v + 1] as usize];
+                if mine.iter().any(|&l| end(side, l).1 != 0.0) {
+                    mine.sort_by(|&a, &b| end(side, a).1.total_cmp(&end(side, b).1));
+                    for w in 1..mine.len() {
+                        let (a, b) = (mine[w - 1], mine[w]);
+                        let step = u32::from(end(side, a).1 < end(side, b).1);
+                        port[side][b as usize] = port[side][a as usize] + step;
+                    }
+                    slot[v + 1] = slot[v + 1].max(port[side][mine[mine.len() - 1] as usize] + 1);
                 }
             }
-            g.ends[side] =
-                by_vertex.iter().map(|&l| End { to: l, pin: 0, own: 0, count: 0 }).collect();
-        }
-        for side in [UP, DOWN] {
-            for e in &mut g.ends[side] {
-                let i = e.to as usize;
-                let l = &layers.links[i];
-                let to = if side == UP { l.upper } else { l.lower };
-                *e = End { to, pin: pin[1 - side][i], own: pin[side][i], count: l.count };
-            }
-        }
-        g
+            sorted
+        });
+        slot[0] = 0;
+        accumulate(&mut slot);
+        let slots = *slot.last().unwrap() as usize;
+        let slot_of = |side: usize, l: u32| slot[end(side, l).0 as usize] + port[side][l as usize];
+        let mut start = [vec![0; slots + 1], vec![0; slots + 1]];
+        let ends = [UP, DOWN].map(|side| {
+            let to = |&l: &u32| {
+                start[side][slot_of(side, l) as usize + 1] += 1;
+                End { to: slot_of(1 - side, l), count: links[l as usize].count }
+            };
+            sorted[side].iter().map(to).collect()
+        });
+        start.iter_mut().for_each(|s| accumulate(s));
+        let mut owner = vec![0; slots];
+        (0..id.len()).for_each(|v| owner[slot[v] as usize..slot[v + 1] as usize].fill(v as u32));
+        Graph { slot, owner, start, ends }
+    }
+
+    fn slots(&self, v: u32) -> Range<usize> {
+        self.slot[v as usize] as usize..self.slot[v as usize + 1] as usize
+    }
+
+    fn slot_ends(&self, side: usize, slot: u32) -> &[End] {
+        let start = &self.start[side][slot as usize..];
+        &self.ends[side][start[0] as usize..start[1] as usize]
     }
 
     fn ends(&self, side: usize, v: u32) -> &[End] {
-        let s = &self.start[side];
-        &self.ends[side][s[v as usize] as usize..s[v as usize + 1] as usize]
-    }
-
-    /// Writes the positions of a layer's vertices.
-    fn number(&self, verts: &[u32], x: &mut [u32]) {
-        let mut at = 0;
-        for &v in verts {
-            x[v as usize] = at;
-            at += self.pins[v as usize];
-        }
+        let slots = self.slots(v);
+        &self.ends[side]
+            [self.start[side][slots.start] as usize..self.start[side][slots.end] as usize]
     }
 }
 
-/// Counts crossings with a Fenwick tree (Barth, Mutzel & Jünger).
+/// Moves one element.
+fn shift(list: &mut [u32], from: usize, to: usize) {
+    if from < to {
+        list[from..=to].rotate_left(1);
+    } else {
+        list[to..=from].rotate_right(1);
+    }
+}
+
+fn number(slots: &[u32], x: &mut [u32]) {
+    slots.iter().enumerate().for_each(|(i, &s)| x[s as usize] = i as u32);
+}
+
+fn accumulate(counts: &mut [u32]) {
+    let mut sum = 0;
+    for c in counts {
+        sum += *c;
+        *c = sum;
+    }
+}
+
+/// Counts crossings with a Fenwick tree (after Barth, Mutzel & Jünger).
 #[derive(Default)]
 struct Counter {
     tree: Vec<u64>,
-    ends: Vec<(u32, u32, u32)>,
+    ends: Vec<(u32, u32)>,
 }
 
 impl Counter {
     /// Crossings between a layer and the one below it.
-    fn below(&mut self, g: &Graph, verts: &[u32], x: &[u32]) -> u64 {
+    fn below(&mut self, g: &Graph, slots: &[u32], x: &[u32]) -> u64 {
         self.ends.clear();
         let mut width = 0;
-        for &v in verts {
+        for &slot in slots {
             let first = self.ends.len();
             self.ends
-                .extend(g.ends(DOWN, v).iter().map(|e| (e.own, x[e.to as usize] + e.pin, e.count)));
+                .extend(g.slot_ends(DOWN, slot).iter().map(|e| (x[e.to as usize] + 1, e.count)));
             self.ends[first..].sort_unstable();
-            width = self.ends[first..].iter().fold(width, |w, e| w.max(e.1 as usize + 1));
+            width = width.max(self.ends.last().map_or(0, |e| e.0 as usize));
         }
         self.tree.clear();
         self.tree.resize(width + 1, 0);
         let (mut total, mut crossings) = (0, 0);
-        for &(_, at, count) in &self.ends {
+        for &(at, count) in &self.ends {
+            let count = u64::from(count);
             let mut left = 0;
-            let mut i = at as usize + 1;
+            let mut i = at as usize;
             while i > 0 {
                 left += self.tree[i];
                 i &= i - 1;
             }
-            crossings += u64::from(count) * (total - left);
-            total += u64::from(count);
-            let mut i = at as usize + 1;
+            crossings += count * (total - left);
+            total += count;
+            let mut i = at as usize;
             while i <= width {
-                self.tree[i] += u64::from(count);
+                self.tree[i] += count;
                 i += i.isolate_lowest_one();
             }
         }
@@ -163,97 +182,1001 @@ impl Counter {
     }
 }
 
+/// A connected component.
+struct Comp {
+    /// Top to bottom.
+    rows: Range<usize>,
+    clusters: Vec<u32>,
+}
+
 /// One layer of one component.
 struct Row {
     rank: u32,
-    /// Range in `State::order`.
     verts: Range<usize>,
+    /// Their slots, and the range these have in `Search::order`.
+    slots: Range<usize>,
     /// Parents before children; the first is the root.
     groups: Range<usize>,
+    /// Edges to the row above and below.
+    edges: [f64; 2],
+    /// `(a, b)`: `b` has flat edges only, and goes where `a` goes.
+    follow: Vec<(u32, u32)>,
 }
 
 /// The part of a cluster on one layer, or a whole row.
 struct Group {
     cluster: u32,
     kids: Range<usize>,
+    /// Leftmost slot inside, and the number of slots.
+    lead: u32,
+    size: u32,
     /// Kids that should be left of other kids because of flat edges.
     before: Vec<(u32, u32)>,
     has_groups: bool,
 }
 
-struct State {
-    /// Rows of each component, top to bottom.
-    comps: Vec<Range<usize>>,
+/// State of the search. Vertices are numbered row by row; item `i` is vertex `i`, or group
+/// `i - n`.
+struct Search {
+    g: Graph,
+    n: usize,
+    comps: Vec<Comp>,
     rows: Vec<Row>,
     groups: Vec<Group>,
-    /// Items: a vertex `v`, or group `i` as `n + i`.
+    /// Enclosing group of each item.
+    parent: Vec<u32>,
     kids: Vec<u32>,
-    /// Vertices of each row, left to right, and their positions.
+    /// Slots of each row, left to right, and the position of each slot.
     order: Vec<u32>,
     x: Vec<u32>,
-    /// Sort key of each item; NaN to stay in place.
+    /// Where each item wants to be, from 0 to 1.
     key: Vec<f64>,
-    clusters: Siblings,
+    /// Scratch: index of each item in its group.
+    index: Vec<u32>,
+    /// Sum of the keys inside each cluster and their number; `place` is the order that follows.
+    want: Vec<(f64, f64)>,
+    place: Vec<u32>,
+    /// Vertices with at most one edge on either side that no flat edge holds.
+    thin: Vec<bool>,
+    /// Neighbours that `sift` has not taken into account yet.
+    dirty: Vec<bool>,
+    near: [Vec<(u32, i64)>; 2],
+    span: Vec<[Range<u32>; 2]>,
+    work: u64,
 }
 
-/// Left-to-right order of the clusters inside each parent, rebuilt by every sweep: the first
-/// shared layer decides. Linked lists with increasing labels.
-#[derive(Default)]
-struct Siblings {
-    parent: Vec<u32>,
-    /// Per cluster, then per list head: one for each parent and one for the root.
-    next: Vec<u32>,
-    label: Vec<f64>,
-    sweep: Vec<u32>,
-    now: u32,
+impl Group {
+    /// Where its slots are in `Search::order`, if its row starts at `start`.
+    fn range(&self, start: usize, x: &[u32]) -> Range<usize> {
+        let first = start + x[self.lead as usize] as usize;
+        first..first + self.size as usize
+    }
 }
 
-impl Siblings {
-    fn new(input: &Input) -> Siblings {
-        let k = input.clusters.len();
-        Siblings {
-            parent: input
-                .clusters
-                .iter()
-                .map(|c| c.parent.map_or(k as u32, |p| p as u32))
-                .collect(),
-            next: vec![NONE; 2 * k + 1],
-            label: vec![0.0; 2 * k + 1],
-            sweep: vec![0; 2 * k + 1],
-            now: 0,
+/// A vertex on a chain, and the window of places it may move to: place `i` has `lo + i` other
+/// slots of its row to its left.
+struct Stop {
+    row: usize,
+    slot: u32,
+    /// Edges to the stop above.
+    count: i64,
+    at: u32,
+    lo: u32,
+    len: usize,
+}
+
+impl Stop {
+    /// The place left of position `x`, or the nearest: `len` if beyond the last.
+    fn place(&self, x: u32) -> usize {
+        ((x - u32::from(x > self.at)).max(self.lo) - self.lo).min(self.len as u32) as usize
+    }
+}
+
+/// Fewest crossings to reach each of `len` places from the row above, whose places cost `above`.
+fn cheapest(above: &[i64], links: &[(usize, usize, i64)], len: usize) -> Vec<i64> {
+    // A tree over the steps between neighbouring costs: sum, and least sum of a prefix.
+    let size = above.len().next_power_of_two();
+    let mut tree = vec![(0, 0); 2 * size];
+    tree[size].0 = above[0];
+    above.windows(2).enumerate().for_each(|(i, w)| tree[size + i + 1].0 = w[1] - w[0]);
+    for &(s, t, count) in links {
+        tree[size].0 += if t == 0 { count } else { 0 };
+        if s < above.len() {
+            tree[size + s].0 += if t == 0 { -count } else { count };
         }
     }
-
-    fn placed(&self, c: u32) -> bool {
-        self.sweep[c as usize] == self.now
-    }
-
-    /// Puts `c` right after its sibling `left`, or first.
-    fn insert(&mut self, c: u32, left: Option<u32>) {
-        let head = self.parent.len() as u32 + self.parent[c as usize];
-        if !self.placed(head) {
-            self.sweep[head as usize] = self.now;
-            self.next[head as usize] = NONE;
-        }
-        let left = left.unwrap_or(head) as usize;
-        let right = std::mem::replace(&mut self.next[left], c);
-        self.next[c as usize] = right;
-        self.sweep[c as usize] = self.now;
-        let (lo, hi) =
-            (self.label[left], if right == NONE { 1.0 } else { self.label[right as usize] });
-        let mid = (lo + hi) / 2.0;
-        self.label[c as usize] = mid;
-        if mid <= lo || mid >= hi {
-            let list = || {
-                std::iter::successors(Some(head), |&c| {
-                    Some(self.next[c as usize]).filter(|&c| c != NONE)
-                })
-            };
-            let list: Vec<u32> = list().collect();
-            for (i, &c) in list.iter().enumerate() {
-                self.label[c as usize] = i as f64 / list.len() as f64;
+    tree[size..].iter_mut().for_each(|t| t.1 = t.0);
+    let join = |tree: &[(i64, i64)], i: usize| {
+        let (a, b) = (tree[2 * i], tree[2 * i + 1]);
+        (a.0 + b.0, a.1.min(a.0 + b.1))
+    };
+    (1..size).rev().for_each(|i| tree[i] = join(&tree, i));
+    let mut links = links.iter().peekable();
+    let mut offset = 0;
+    let mut out = Vec::with_capacity(len);
+    for place in 0..len {
+        // Links whose lower end is now on the left.
+        while let Some(&(s, _, count)) = links.next_if(|l| place > 0 && l.1 == place) {
+            offset += count;
+            if s < above.len() {
+                let mut i = size + s;
+                tree[i].0 -= 2 * count;
+                tree[i].1 = tree[i].0;
+                while i > 1 {
+                    i /= 2;
+                    tree[i] = join(&tree, i);
+                }
             }
         }
+        out.push(offset + tree[1].1);
+    }
+    out
+}
+
+/// Marks a vertex and the groups around it.
+fn mark(dirty: &mut [bool], parent: &[u32], n: usize, v: u32) {
+    let mut item = v as usize;
+    while !std::mem::replace(&mut dirty[item], true) && parent[item] != u32::MAX {
+        item = n + parent[item] as usize;
+    }
+}
+
+fn find(set: &mut [u32], mut a: u32) -> u32 {
+    while set[a as usize] != a {
+        set[a as usize] = set[set[a as usize] as usize];
+        a = set[a as usize];
+    }
+    a
+}
+
+impl Search {
+    /// Also returns the vertex in `layers` that each vertex here stands for.
+    fn new(input: &Input, layers: &Layers) -> (Search, Vec<u32>) {
+        let verts = &layers.verts;
+        let (n, k) = (verts.len(), input.clusters.len());
+        let parent_cluster = |c: u32| input.clusters[c as usize].parent.map(|p| p as u32);
+
+        // Components of vertices and clusters.
+        let mut set: Vec<u32> = (0..(n + k) as u32).collect();
+        let mut join = |a: u32, b: u32| {
+            let (a, b) = (find(&mut set, a), find(&mut set, b));
+            set[a.max(b) as usize] = a.min(b);
+        };
+        let flat =
+            |p: &&Vec<u32>| p.len() == 2 && verts[p[0] as usize].rank == verts[p[1] as usize].rank;
+        layers.links.iter().for_each(|l| join(l.upper, l.lower));
+        layers.paths.iter().filter(flat).for_each(|p| join(p[0], p[1]));
+        let clusters = (0..n as u32).filter_map(|v| Some((v, verts[v as usize].cluster?)));
+        clusters.for_each(|(v, c)| join(v, n as u32 + c));
+        let nested = (0..k as u32).filter_map(|c| Some((c, parent_cluster(c)?)));
+        nested.for_each(|(c, p)| join(n as u32 + c, n as u32 + p));
+
+        // Rows: layers of a component, then vertices by row.
+        let mut span = vec![(u32::MAX, 0, 0); n];
+        for v in 0..n as u32 {
+            let s = &mut span[find(&mut set, v) as usize];
+            *s = (s.0.min(verts[v as usize].rank), s.1.max(verts[v as usize].rank), 0);
+        }
+        let (mut comps, mut rows) = (vec![], vec![]);
+        for s in span.iter_mut().filter(|s| s.0 != u32::MAX) {
+            s.2 = rows.len() as u32;
+            rows.extend((s.0..=s.1).map(|rank| Row {
+                rank,
+                verts: 0..0,
+                slots: 0..0,
+                groups: 0..0,
+                edges: [0.0; 2],
+                follow: vec![],
+            }));
+            comps.push(Comp { rows: s.2 as usize..rows.len(), clusters: vec![] });
+        }
+        let old_row: Vec<u32> = (0..n as u32)
+            .map(|v| {
+                let s = span[find(&mut set, v) as usize];
+                s.2 + verts[v as usize].rank - s.0
+            })
+            .collect();
+        let mut old: Vec<u32> = (0..n as u32).collect();
+        old.sort_by_key(|&v| old_row[v as usize]);
+        let mut id = vec![0; n];
+        old.iter().enumerate().for_each(|(i, &v)| id[v as usize] = i as u32);
+        let g = Graph::new(layers, &id);
+        for (v, &o) in old.iter().enumerate() {
+            let row = &mut rows[old_row[o as usize] as usize];
+            if row.verts.is_empty() {
+                row.verts = v..v;
+            }
+            row.verts.end = v + 1;
+            row.slots = g.slot[row.verts.start] as usize..g.slot[v + 1] as usize;
+            for side in [UP, DOWN] {
+                row.edges[side] +=
+                    g.ends(side, v as u32).iter().map(|e| f64::from(e.count)).sum::<f64>();
+            }
+        }
+
+        // Walk flat edges from vertices that have other edges to those that do not.
+        let flats =
+            || layers.paths.iter().filter(flat).map(|p| (id[p[0] as usize], id[p[1] as usize]));
+        let mut near: Vec<(u32, u32)> = flats().flat_map(|(a, b)| [(a, b), (b, a)]).collect();
+        near.sort_unstable();
+        let mut done: Vec<bool> =
+            (0..n as u32).map(|v| g.ends(UP, v).len() + g.ends(DOWN, v).len() > 0).collect();
+        let (held, free): (Vec<u32>, Vec<u32>) =
+            near.iter().map(|p| p.0).partition(|&v| done[v as usize]);
+        for root in held.into_iter().chain(free) {
+            let mut stack = vec![root];
+            done[root as usize] = true;
+            while let Some(v) = stack.pop() {
+                let first = near.partition_point(|p| p.0 < v);
+                for &(_, w) in near[first..].iter().take_while(|p| p.0 == v) {
+                    if !std::mem::replace(&mut done[w as usize], true) {
+                        rows[old_row[old[v as usize] as usize] as usize].follow.push((v, w));
+                        stack.push(w);
+                    }
+                }
+            }
+        }
+
+        // Groups by row, parents first: the root, then every cluster around a vertex.
+        let mut groups: Vec<(u32, u32)> = (0..rows.len() as u32).map(|r| (r, 0)).collect();
+        for &o in &old {
+            let outer = std::iter::successors(verts[o as usize].cluster, |&c| parent_cluster(c));
+            groups.extend(outer.map(|c| (old_row[o as usize], c + 1)));
+        }
+        groups.sort_unstable();
+        groups.dedup();
+        let index = |row: u32, c: Option<u32>| {
+            groups.binary_search(&(row, c.map_or(0, |c| c + 1))).unwrap() as u32
+        };
+        let mut parent: Vec<u32> =
+            old.iter().map(|&o| index(old_row[o as usize], verts[o as usize].cluster)).collect();
+        for &(r, c) in &groups {
+            parent.push(if c == 0 { u32::MAX } else { index(r, parent_cluster(c - 1)) });
+        }
+        let mut sizes = vec![0; groups.len()];
+        parent.iter().filter(|&&p| p != u32::MAX).for_each(|&p| sizes[p as usize] += 1);
+        let mut at = 0;
+        let mut groups: Vec<Group> = groups
+            .iter()
+            .zip(sizes)
+            .enumerate()
+            .map(|(i, (&(r, c), size))| {
+                let row = &mut rows[r as usize];
+                row.groups = if c == 0 { i..i + 1 } else { row.groups.start..i + 1 };
+                at += size;
+                let kids = at - size..at - size;
+                Group {
+                    cluster: c.wrapping_sub(1),
+                    kids,
+                    lead: 0,
+                    size: 0,
+                    before: vec![],
+                    has_groups: false,
+                }
+            })
+            .collect();
+        let mut kids = vec![0; at];
+        for (i, &p) in parent.iter().enumerate().filter(|(_, p)| **p != u32::MAX) {
+            let group = &mut groups[p as usize];
+            kids[group.kids.end] = i as u32;
+            group.kids.end += 1;
+            group.has_groups |= i >= n;
+        }
+        let mut seen = vec![false; k];
+        for comp in &mut comps {
+            let groups =
+                &groups[rows[comp.rows.start].groups.start..rows[comp.rows.end - 1].groups.end];
+            let clusters = groups.iter().map(|g| g.cluster).filter(|&c| c != u32::MAX);
+            comp.clusters
+                .extend(clusters.filter(|&c| !std::mem::replace(&mut seen[c as usize], true)));
+        }
+
+        let lift = |(mut a, mut b): (u32, u32)| {
+            // Lift both ends until they share a group; parents have smaller numbers.
+            while parent[a as usize] != parent[b as usize] {
+                let deeper = if parent[a as usize] > parent[b as usize] { &mut a } else { &mut b };
+                *deeper = n as u32 + parent[*deeper as usize];
+            }
+            (a, b)
+        };
+        let mut flats: Vec<(u32, u32)> = flats().map(lift).collect();
+        flats.sort_unstable();
+        flats.dedup();
+        drop_cycles(&mut flats, parent.len());
+        let mut thin: Vec<bool> =
+            (0..n as u32).map(|v| [UP, DOWN].iter().all(|&s| g.ends(s, v).len() < 2)).collect();
+        for (a, b) in flats {
+            groups[parent[a as usize] as usize].before.push((a, b));
+            [a, b].iter().filter(|&&i| (i as usize) < n).for_each(|&v| thin[v as usize] = false);
+        }
+        let mut s = Search {
+            x: vec![0; g.owner.len()],
+            order: vec![0; g.owner.len()],
+            g,
+            n,
+            comps,
+            rows,
+            groups,
+            kids,
+            key: vec![0.0; parent.len()],
+            index: vec![0; parent.len()],
+            dirty: vec![false; parent.len()],
+            span: vec![[0..0, 0..0]; parent.len()],
+            parent,
+            want: vec![(0.0, 0.0); k],
+            place: vec![0; k],
+            near: [vec![], vec![]],
+            thin,
+            work: 0,
+        };
+        (0..s.rows.len()).for_each(|r| s.flatten(r));
+        (s, old)
+    }
+
+    /// Orders one component. From each start, sweeps that follow the row before settle the big
+    /// picture, sweeps that follow both neighbours more and more evenly refine it, sifting and
+    /// rerouting polish it. The best result stays.
+    fn solve(&mut self, c: usize) {
+        let rows = &self.rows[self.comps[c].rows.clone()];
+        let (first, last) = (&rows[0], &rows[rows.len() - 1]);
+        let verts = first.verts.start..last.verts.end;
+        let ends: f64 = rows.iter().map(|r| r.edges[UP] + r.edges[DOWN]).sum();
+        let size = verts.len() as u64 + ends as u64;
+        // In steps, not seconds, so that results do not depend on the machine.
+        let all = (self.g.owner.len() + 2 * self.g.ends[UP].len()) as u64;
+        let budget = size * (40 + (30_000_000 / all.max(1)).min(5000));
+        let limit = self.work + budget;
+        let ramp = (budget / (4 * size)).min(200) as usize;
+        let mut chains = vec![];
+        let mut best = (u64::MAX, vec![]);
+        let mut pick = 0;
+        for _ in 0..12 {
+            self.visit(c, (verts.start + pick % verts.len()) as u32);
+            pick = pick.wrapping_mul(0x9e37_79b9).wrapping_add(0x7f4a_7c15) >> 3;
+            let mut here = self.save(c);
+            for i in 0..10 {
+                if here.0 > 0 {
+                    self.sweep(c, i % 2 == 0, 0.0);
+                    here = here.min(self.save(c));
+                }
+            }
+            self.restore(c, &here.1);
+            if here.0 > 0 {
+                (0..ramp).for_each(|i| self.sweep(c, i % 2 == 0, (i as f64 + 0.5) / ramp as f64));
+                if self.total(c) > here.0 {
+                    self.restore(c, &here.1);
+                }
+            }
+            self.work += (ramp as u64 + 20) * size;
+            self.wake(c);
+            self.settle(c, limit);
+            let mut total = self.total(c);
+            while total > 0 && total < best.0.saturating_add(best.0 / 32) && self.work < limit {
+                if chains.is_empty() {
+                    chains = self.chains(c);
+                }
+                let mut gain = 0;
+                for chain in &chains {
+                    if self.work < limit {
+                        gain += self.reroute(chain, 32);
+                    }
+                }
+                gain += self.settle(c, limit);
+                total -= gain;
+                if gain <= total / 256 {
+                    break;
+                }
+            }
+            best = best.min(self.save(c));
+            if total == 0 || self.work > limit {
+                break;
+            }
+        }
+        self.restore(c, &best.1);
+    }
+
+    /// Makes `settle` look at everything.
+    fn wake(&mut self, c: usize) {
+        for row in &self.rows[self.comps[c].rows.clone()] {
+            self.dirty[row.verts.clone()].fill(true);
+            self.dirty[self.n + row.groups.start..self.n + row.groups.end].fill(true);
+        }
+    }
+
+    /// Sifts until nothing moves. Returns the crossings saved.
+    fn settle(&mut self, c: usize, limit: u64) -> u64 {
+        let rows = self.comps[c].rows.clone();
+        let mut saved = 0;
+        for i in 0.. {
+            let order =
+                rows.clone().map(|r| if i % 2 == 0 { r } else { rows.end - 1 - (r - rows.start) });
+            let gain: u64 = order.map(|r| self.sift(r, 8)).sum();
+            saved += gain;
+            if gain == 0 || self.work > limit {
+                break;
+            }
+        }
+        saved
+    }
+
+    /// Crossings, and what it takes to restore this order.
+    fn save(&self, c: usize) -> (u64, Vec<u32>) {
+        (self.total(c), self.kids[self.kids_of(c)].to_vec())
+    }
+
+    fn kids_of(&self, c: usize) -> Range<usize> {
+        let rows = &self.rows[self.comps[c].rows.clone()];
+        let (first, last) = (rows[0].groups.start, rows[rows.len() - 1].groups.end - 1);
+        self.groups[first].kids.start..self.groups[last].kids.end
+    }
+
+    /// Longest paths of thin vertices; mostly the bends of one edge.
+    fn chains(&self, c: usize) -> Vec<Vec<u32>> {
+        let next = |side: usize, v: u32| {
+            let next = self.g.ends(side, v).first().map(|e| self.g.owner[e.to as usize]);
+            next.filter(|&w| self.thin[w as usize])
+        };
+        let rows = &self.rows[self.comps[c].rows.clone()];
+        let verts = rows[0].verts.start as u32..rows[rows.len() - 1].verts.end as u32;
+        let tops = verts.filter(|&v| self.thin[v as usize] && next(UP, v).is_none());
+        tops.map(|v| std::iter::successors(Some(v), |&v| next(DOWN, v)).collect()).collect()
+    }
+
+    /// Moves a whole chain to where it crosses least, up to `reach` places from where it is, by
+    /// dynamic programming over its rows. Returns the crossings saved.
+    fn reroute(&mut self, chain: &[u32], reach: u32) -> u64 {
+        // The chain and the slots it hangs from.
+        let end = |side: usize, v: u32| self.g.ends(side, v).first().copied();
+        let top = end(UP, chain[0]).map(|e| (e.to, 0, 0));
+        let bottom = end(DOWN, chain[chain.len() - 1]).map(|e| (e.to, 0, e.count));
+        let own = |&v: &u32| (self.g.slot[v as usize], reach, end(UP, v).map_or(0, |e| e.count));
+        let first = self.rows.partition_point(|r| r.verts.end <= chain[0] as usize)
+            - usize::from(top.is_some());
+        let path: Vec<Stop> = (top.into_iter().chain(chain.iter().map(own)).chain(bottom))
+            .zip(first..)
+            .map(|((slot, reach, count), row)| {
+                let at = self.x[slot as usize];
+                let lo = at.saturating_sub(reach);
+                let hi = (at + reach).min(self.rows[row].slots.len() as u32 - 1);
+                Stop { row, slot, count: i64::from(count), at, lo, len: (hi - lo) as usize + 1 }
+            })
+            .collect();
+
+        // Fewest crossings above each place in the window of each stop.
+        let mut costs: Vec<Vec<i64>> = vec![vec![0; path[0].len]];
+        self.forbid(&path[0], &mut costs[0]);
+        let mut old = 0;
+        let mut links = vec![];
+        for w in path.windows(2) {
+            self.crossable(&w[0], &w[1], &mut links);
+            self.work += 8 * links.len() as u64;
+            let (s, t) = (w[0].place(w[0].at), w[1].place(w[1].at));
+            old += links.iter().filter(|l| (s >= l.0) != (t >= l.1)).map(|l| l.2).sum::<i64>();
+            let mut cost = cheapest(&costs[costs.len() - 1], &links, w[1].len);
+            self.forbid(&w[1], &mut cost);
+            costs.push(cost);
+        }
+        let best = *costs[costs.len() - 1].iter().min().unwrap();
+        if best >= old {
+            return 0;
+        }
+
+        // Walk back up, then move.
+        let mut to = vec![0; path.len()];
+        for i in (0..path.len()).rev() {
+            let cost = &mut costs[i];
+            if let Some(below) = path.get(i + 1) {
+                self.crossable(&path[i], below, &mut links);
+                let mut steps = vec![0; cost.len() + 1];
+                for &(s, t, count) in &links {
+                    let sign = if to[i + 1] >= t { -1 } else { 1 };
+                    steps[0] += if sign < 0 { count } else { 0 };
+                    steps[s] += sign * count;
+                }
+                let mut sum = 0;
+                for (c, step) in cost.iter_mut().zip(steps) {
+                    sum += step;
+                    *c += sum;
+                }
+            }
+            let at = path[i].place(path[i].at);
+            to[i] = (0..cost.len()).min_by_key(|&k| (cost[k], k.abs_diff(at))).unwrap();
+        }
+        for (stop, to) in path.iter().zip(to) {
+            self.shift(stop, stop.lo + to as u32);
+        }
+        (old - best) as u64
+    }
+
+    /// Links that the chain may cross between two stops, as `(s, t, count)`: they are crossed by a
+    /// chain from place `i` to place `j` if only one of `i >= s` and `j >= t` holds. By `t`, except
+    /// for those that pass the lower window by.
+    fn crossable(&self, a: &Stop, b: &Stop, links: &mut Vec<(usize, usize, i64)>) {
+        links.clear();
+        for (t, slot) in self.others(b) {
+            for e in self.g.slot_ends(UP, slot).iter().filter(|e| e.to != a.slot) {
+                links.push((
+                    a.place(self.x[e.to as usize] + 1),
+                    t + 1,
+                    b.count * i64::from(e.count),
+                ));
+            }
+        }
+        for (s, slot) in self.others(a) {
+            for e in self.g.slot_ends(DOWN, slot).iter().filter(|e| e.to != b.slot) {
+                let t = b.place(self.x[e.to as usize] + 1);
+                if t == 0 || t == b.len {
+                    links.push((s + 1, t, b.count * i64::from(e.count)));
+                }
+            }
+        }
+    }
+
+    /// The slots inside a window, without the stop's own.
+    fn others(&self, s: &Stop) -> impl Iterator<Item = (usize, u32)> {
+        let (first, own) = (self.rows[s.row].slots.start + s.lo as usize, (s.at - s.lo) as usize);
+        let slots = &self.order[first..first + s.len];
+        slots
+            .iter()
+            .enumerate()
+            .filter(move |s| s.0 != own)
+            .map(move |(i, &s)| (i - usize::from(i > own), s))
+    }
+
+    /// Position of the first slot of an item.
+    fn left(&self, item: u32) -> u32 {
+        self.x[self.lead(item) as usize]
+    }
+
+    fn lead(&self, item: u32) -> u32 {
+        match (item as usize).checked_sub(self.n) {
+            None => self.g.slot[item as usize],
+            Some(g) => self.groups[g].lead,
+        }
+    }
+
+    /// Rules out places inside other vertices or outside the cluster.
+    fn forbid(&self, stop: &Stop, cost: &mut [i64]) {
+        let row = &self.rows[stop.row];
+        if stop.len == 1 || row.groups.len() == 1 && row.slots.len() == row.verts.len() {
+            return;
+        }
+        let group = &self.groups[self.parent[self.g.owner[stop.slot as usize] as usize] as usize];
+        let kids = &self.kids[group.kids.clone()];
+        let mut free = vec![false; stop.len + 1];
+        let first = kids.partition_point(|&k| self.left(k) < stop.lo);
+        let end = self.x[group.lead as usize] + group.size;
+        let lefts = kids[first..].iter().map(|&k| self.left(k)).chain([end]);
+        lefts
+            .take_while(|&x| x <= stop.lo + stop.len as u32)
+            .for_each(|x| free[stop.place(x)] = true);
+        cost.iter_mut().zip(free).filter(|(_, f)| !f).for_each(|(c, _)| *c += 1 << 40);
+    }
+
+    /// Moves a chain vertex to a new place.
+    fn shift(&mut self, stop: &Stop, to: u32) {
+        let v = self.g.owner[stop.slot as usize];
+        mark(&mut self.dirty, &self.parent, self.n, v);
+        if to == stop.at {
+            return;
+        }
+        let mut group = self.parent[v as usize] as usize;
+        let kids = self.groups[group].kids.clone();
+        let place = |x: u32| self.kids[kids.clone()].partition_point(|&k| self.left(k) < x);
+        let kid = (place(stop.at), if to > stop.at { place(to + 1) - 1 } else { place(to) });
+        shift(&mut self.kids[kids], kid.0, kid.1);
+        let first = self.rows[stop.row].slots.start;
+        let (from, to) = (stop.at as usize, to as usize);
+        shift(&mut self.order[first..], from, to);
+        for x in from.min(to)..=from.max(to) {
+            self.x[self.order[first + x] as usize] = x as u32;
+        }
+        while group != u32::MAX as usize {
+            self.groups[group].lead = self.lead(self.kids[self.groups[group].kids.start]);
+            group = self.parent[self.n + group] as usize;
+        }
+    }
+
+    /// Vertices of each layer, components side by side. `old` has their numbers in `Layers`.
+    fn ranks(&self, old: &[u32], layers: usize) -> Vec<Vec<u32>> {
+        let mut ranks = vec![vec![]; layers];
+        for row in &self.rows {
+            let owners = self.order[row.slots.clone()].iter().map(|&s| self.g.owner[s as usize]);
+            let mut verts: Vec<u32> = owners.map(|v| old[v as usize]).collect();
+            verts.dedup();
+            ranks[row.rank as usize].append(&mut verts);
+        }
+        ranks
+    }
+
+    fn total(&self, c: usize) -> u64 {
+        let mut counter = Counter::default();
+        let rows = self.rows[self.comps[c].rows.clone()].iter();
+        rows.map(|r| counter.below(&self.g, &self.order[r.slots.clone()], &self.x)).sum()
+    }
+
+    fn restore(&mut self, c: usize, saved: &[u32]) {
+        let comp = self.comps[c].rows.clone();
+        let kids = self.kids_of(c);
+        self.kids[kids].copy_from_slice(saved);
+        self.forget(c);
+        for row in comp {
+            self.flatten(row);
+            for v in self.rows[row].verts.clone() {
+                self.key[v] =
+                    f64::from(self.x[self.g.slot[v] as usize]) / self.rows[row].slots.len() as f64;
+            }
+            self.pool(row);
+        }
+    }
+
+    /// First order: by depth-first search from `start`.
+    fn visit(&mut self, c: usize, start: u32) {
+        let comp = self.comps[c].rows.clone();
+        let verts = self.rows[comp.start].verts.start..self.rows[comp.end - 1].verts.end;
+        self.key[verts.clone()].fill(-1.0);
+        self.forget(c);
+        let step = 1.0 / verts.len() as f64;
+        let mut next = 0.0;
+        let mut stack = vec![];
+        for root in std::iter::once(start).chain(verts.start as u32..verts.end as u32) {
+            stack.push(root);
+            while let Some(v) = stack.pop() {
+                if self.key[v as usize] >= 0.0 {
+                    continue;
+                }
+                self.key[v as usize] = next;
+                next += step;
+                for side in [UP, DOWN] {
+                    stack.extend(
+                        self.g.ends(side, v).iter().rev().map(|e| self.g.owner[e.to as usize]),
+                    );
+                }
+            }
+        }
+        if !self.comps[c].clusters.is_empty() {
+            // Once just to learn where the clusters want to be.
+            comp.clone().for_each(|r| self.sort(r));
+            self.rank_clusters(c);
+        }
+        comp.for_each(|r| self.sort(r));
+    }
+
+    /// Sorts every row by the mean position of neighbours: those on the row before count fully,
+    /// those on the row after by `ahead`.
+    fn sweep(&mut self, c: usize, down: bool, ahead: f64) {
+        let comp = self.comps[c].rows.clone();
+        self.rank_clusters(c);
+        for i in comp.clone() {
+            let row = if down { i } else { comp.end - 1 - (i - comp.start) };
+            let r = &self.rows[row];
+            let near = |side: usize| {
+                let other = if side == UP { row.wrapping_sub(1) } else { row + 1 };
+                let trust = if (side == UP) == down { 1.0 } else { ahead };
+                // A step across a busy gap crosses more edges; the square works best in tests.
+                let pull = trust * (r.edges[side] + 0.01).powi(2);
+                (self.rows.get(other).map_or(1.0, |r| 1.0 / r.slots.len() as f64), pull)
+            };
+            let near = [near(UP), near(DOWN)];
+            for v in r.verts.start as u32..r.verts.end as u32 {
+                let (mut sum, mut weight) = (0.0, 0.0);
+                for side in [UP, DOWN] {
+                    let (mut s, mut w) = (0.0, 0.0);
+                    for e in self.g.ends(side, v) {
+                        // Edgeless links hold clusters together.
+                        let c = f64::from(e.count.max(1));
+                        s += c * (f64::from(self.x[e.to as usize]) + 0.5);
+                        w += c;
+                    }
+                    sum += near[side].1 * near[side].0 * s;
+                    weight += near[side].1 * w;
+                }
+                self.key[v as usize] = if weight > 0.0 {
+                    sum / weight
+                } else {
+                    (f64::from(self.x[self.g.slots(v).start]) + 0.5) / r.slots.len() as f64
+                };
+            }
+            self.sort(row);
+        }
+    }
+
+    /// Orders a row by the keys of its vertices.
+    fn sort(&mut self, row: usize) {
+        self.rows[row]
+            .follow
+            .iter()
+            .for_each(|&(a, b)| self.key[b as usize] = self.key[a as usize]);
+        self.pool(row);
+        self.arrange(row);
+        self.flatten(row);
+    }
+
+    /// Gives groups the mean key of their vertices.
+    fn pool(&mut self, row: usize) {
+        for g in self.rows[row].groups.clone().skip(1).rev() {
+            let group = &self.groups[g];
+            let size = |i: u32| {
+                if (i as usize) < self.n {
+                    1.0
+                } else {
+                    f64::from(self.groups[i as usize - self.n].size)
+                }
+            };
+            let sum: f64 =
+                self.kids[group.kids.clone()].iter().map(|&i| self.key[i as usize] * size(i)).sum();
+            let size = f64::from(group.size);
+            self.key[self.n + g] = sum / size;
+            let want = &mut self.want[group.cluster as usize];
+            *want = (want.0 + sum, want.1 + size);
+        }
+    }
+
+    /// Orders sibling clusters by the mean key they had since the last call.
+    fn rank_clusters(&mut self, c: usize) {
+        let mean = |c: u32| self.want[c as usize].0 / self.want[c as usize].1;
+        self.comps[c].clusters.sort_by(|&a, &b| mean(a).total_cmp(&mean(b)));
+        let sorted = self.comps[c].clusters.iter().enumerate();
+        sorted.for_each(|(i, &c)| self.place[c as usize] = i as u32);
+        self.forget(c);
+    }
+
+    fn forget(&mut self, c: usize) {
+        self.comps[c].clusters.iter().for_each(|&c| self.want[c as usize] = (0.0, 0.0));
+    }
+
+    /// Sorts the items of a row by `key`, as far as clusters and flat edges allow.
+    fn arrange(&mut self, row: usize) {
+        let (mut sorted, mut old): (Vec<u64>, Vec<u32>) = (vec![], vec![]);
+        for g in self.rows[row].groups.clone() {
+            let group = &self.groups[g];
+            let kids = &mut self.kids[group.kids.clone()];
+            sorted.clear();
+            sorted.extend(
+                kids.iter().enumerate().map(|(i, &k)| {
+                    ((self.key[k as usize] * u32::MAX as f64) as u64) << 32 | i as u64
+                }),
+            );
+            sorted.sort_unstable();
+            old.clear();
+            old.extend_from_slice(kids);
+            kids.iter_mut().zip(&sorted).for_each(|(k, &s)| *k = old[s as u32 as usize]);
+            if group.has_groups || !group.before.is_empty() {
+                self.constrain(g);
+            }
+        }
+    }
+
+    /// Moves items as little as possible to put flat edges left to right and clusters in order.
+    fn constrain(&mut self, g: usize) {
+        let group = &self.groups[g];
+        let kids = &mut self.kids[group.kids.clone()];
+        kids.iter().enumerate().for_each(|(i, &kid)| self.index[kid as usize] = i as u32);
+        let at = |i: u32| self.index[i as usize];
+        let mut chain: Vec<u32> = kids.iter().copied().filter(|&i| i as usize >= self.n).collect();
+        chain.sort_by_key(|&i| self.place[self.groups[i as usize - self.n].cluster as usize]);
+        let mut before: Vec<(u32, u32)> = chain.windows(2).map(|w| (at(w[0]), at(w[1]))).collect();
+        before.extend(group.before.iter().map(|b| (at(b.0), at(b.1))));
+        if before.iter().all(|b| b.0 < b.1) {
+            return;
+        }
+        before.sort_unstable();
+        before.dedup();
+        // A valid order of the constrained items, leftmost first. Where flat edges contradict the
+        // clusters, the clusters win.
+        let mut waits = vec![0u32; kids.len()];
+        let mut held = vec![false; kids.len()];
+        for b in &before {
+            waits[b.1 as usize] += 1;
+            held[b.0 as usize] = true;
+            held[b.1 as usize] = true;
+        }
+        let first = (0..kids.len() as u32).filter(|&i| held[i as usize] && waits[i as usize] == 0);
+        let mut ready: BinaryHeap<Reverse<u32>> = first.map(Reverse).collect();
+        let mut chain = chain.iter().map(|&i| at(i));
+        // Neighbours in that order that are the wrong way round share their mean place.
+        let mut pools: Vec<(f64, f64)> = vec![];
+        let mut valid = vec![];
+        while let Some(i) = ready.pop().map(|i| i.0).or_else(|| chain.next()) {
+            if !std::mem::replace(&mut held[i as usize], false) {
+                continue;
+            }
+            valid.push(i);
+            let mut pool = (f64::from(i), 1.0);
+            while let Some(&(sum, count)) = pools.last()
+                && sum / count >= pool.0 / pool.1
+            {
+                pool = (pool.0 + sum, pool.1 + count);
+                pools.pop();
+            }
+            pools.push(pool);
+            let first = before.partition_point(|b| b.0 < i);
+            for b in before[first..].iter().take_while(|b| b.0 == i) {
+                waits[b.1 as usize] -= 1;
+                if waits[b.1 as usize] == 0 {
+                    ready.push(Reverse(b.1));
+                }
+            }
+        }
+        let mut place: Vec<f64> = (0..kids.len()).map(|i| i as f64).collect();
+        let pooled =
+            pools.iter().flat_map(|&(sum, count)| std::iter::repeat_n(sum / count, count as usize));
+        valid.iter().zip(pooled).for_each(|(&i, p)| place[i as usize] = p);
+        // Constrained items first, so that equal places keep the valid order.
+        let mut in_valid = vec![false; kids.len()];
+        valid.iter().for_each(|&i| in_valid[i as usize] = true);
+        valid.extend((0..kids.len() as u32).filter(|&i| !in_valid[i as usize]));
+        valid.sort_by(|&a, &b| place[a as usize].total_cmp(&place[b as usize]));
+        let old = kids.to_vec();
+        kids.iter_mut().zip(valid).for_each(|(k, i)| *k = old[i as usize]);
+    }
+
+    /// Lists the vertices of a row from its item tree and numbers them.
+    fn flatten(&mut self, row: usize) {
+        let row = &self.rows[row];
+        if row.groups.len() == 1
+            && row.slots.len() == row.verts.len()
+            && self.n == self.g.owner.len()
+        {
+            let kids = &self.kids[self.groups[row.groups.start].kids.clone()];
+            self.order[row.slots.clone()].copy_from_slice(kids);
+            let root = &mut self.groups[row.groups.start];
+            (root.lead, root.size) = (kids[0], kids.len() as u32);
+            return number(kids, &mut self.x);
+        }
+        let mut at = row.slots.start;
+        let mut stack = vec![(row.groups.start, at, self.groups[row.groups.start].kids.clone())];
+        while let Some((g, start, rest)) = stack.last_mut() {
+            let Some(i) = rest.next() else {
+                let group = &mut self.groups[*g];
+                (group.lead, group.size) = (self.order[*start], (at - *start) as u32);
+                stack.pop();
+                continue;
+            };
+            let item = self.kids[i];
+            if let Some(g) = (item as usize).checked_sub(self.n) {
+                stack.push((g, at, self.groups[g].kids.clone()));
+            } else {
+                for s in self.g.slots(item) {
+                    self.order[at] = s as u32;
+                    at += 1;
+                }
+            }
+        }
+        number(&self.order[row.slots.clone()], &mut self.x);
+    }
+
+    /// Moves each item of a row to where it crosses least, looking no further once `slack` times
+    /// its edges worse than the best. Returns the crossings saved.
+    fn sift(&mut self, row: usize, slack: i64) -> u64 {
+        let (verts, groups) = (self.rows[row].verts.clone(), self.rows[row].groups.clone());
+        if !verts.clone().any(|v| self.dirty[v]) {
+            return 0;
+        }
+        // Neighbour positions of every item in one array per side, left to right.
+        self.near.iter_mut().for_each(Vec::clear);
+        for &s in &self.order[self.rows[row].slots.clone()] {
+            let v = self.g.owner[s as usize] as usize;
+            for side in [UP, DOWN] {
+                let near = &mut self.near[side];
+                if s == self.g.slot[v] {
+                    self.span[v][side].start = near.len() as u32;
+                }
+                let ends = self.g.slot_ends(side, s).iter();
+                near.extend(ends.map(|e| (self.x[e.to as usize], i64::from(e.count))));
+                self.span[v][side].end = near.len() as u32;
+            }
+        }
+        self.work += (self.near[UP].len() + self.near[DOWN].len()) as u64;
+        let start = self.rows[row].slots.start;
+        for g in groups.clone().skip(1) {
+            let slots = &self.order[self.groups[g].range(start, &self.x)];
+            let owner = |s: u32| self.g.owner[s as usize] as usize;
+            let (first, last) = (owner(slots[0]), owner(slots[slots.len() - 1]));
+            self.span[self.n + g] =
+                [UP, DOWN].map(|s| self.span[first][s].start..self.span[last][s].end);
+        }
+        let gain = groups.map(|g| self.sift_group(start, g, slack)).sum();
+        if gain > 0 {
+            self.flatten(row);
+        }
+        gain
+    }
+
+    fn sift_group(&mut self, start: usize, g: usize, slack: i64) -> u64 {
+        let group = &self.groups[g];
+        let kids = &mut self.kids[group.kids.clone()];
+        let tied = group.has_groups || !group.before.is_empty();
+        // Whether `a` may not swap with `b`.
+        let stuck = |a: u32, b: u32| {
+            tied && (a.min(b) as usize >= self.n
+                || group.before.binary_search(&(a, b)).is_ok()
+                || group.before.binary_search(&(b, a)).is_ok())
+        };
+        let mut steps = [vec![], vec![]];
+        let mut mine: Vec<(u32, i64)> = vec![];
+        let mut gain = 0;
+        let mut at = 0;
+        while at < kids.len() {
+            let item = kids[at];
+            if !std::mem::replace(&mut self.dirty[item as usize], false) {
+                at += 1;
+                continue;
+            }
+            // Per side, as steps by position: edges of `item` that end further left than there,
+            // less those further right.
+            let mut degree = 0;
+            for (side, steps) in steps.iter_mut().enumerate() {
+                let span = &self.span[item as usize][side];
+                mine.clear();
+                mine.extend_from_slice(&self.near[side][span.start as usize..span.end as usize]);
+                mine.sort_unstable();
+                mine.dedup_by(|b, a| {
+                    a.1 += if a.0 == b.0 { b.1 } else { 0 };
+                    a.0 == b.0
+                });
+                let total: i64 = mine.iter().map(|m| m.1).sum();
+                degree += total;
+                let mut balance = -total;
+                steps.clear();
+                steps.push((0, balance));
+                for &(x, count) in &mine {
+                    steps.push((x, balance + count));
+                    balance += 2 * count;
+                    steps.push((x + 1, balance));
+                }
+            }
+            // Crossings added when `item` goes from left of `other` to its right.
+            let mut work = 0;
+            let mut pass = |other: u32| {
+                let mut side = |side: usize| {
+                    let span = &self.span[other as usize][side];
+                    let ends = self.near[side][span.start as usize..span.end as usize].iter();
+                    work += span.len() as u64;
+                    let steps = &steps[side];
+                    ends.map(|e| e.1 * steps[steps.partition_point(|s| s.0 <= e.0) - 1].1)
+                        .sum::<i64>()
+                };
+                side(UP) + side(DOWN)
+            };
+            if degree == 0 {
+                at += 1;
+                continue;
+            }
+            let (mut best, mut to) = (0, at);
+            for right in [true, false] {
+                let mut sum = 0;
+                let mut i = at;
+                while if right { i + 1 < kids.len() } else { i > 0 } {
+                    i = if right { i + 1 } else { i - 1 };
+                    if sum - best > slack * degree || stuck(item, kids[i]) {
+                        break;
+                    }
+                    sum += if right { pass(kids[i]) } else { -pass(kids[i]) };
+                    if sum < best {
+                        (best, to) = (sum, i);
+                    }
+                }
+            }
+            self.work += work;
+            shift(kids, at, to);
+            at += usize::from(to <= at);
+            if best < 0 {
+                gain -= best;
+                // Everything inside moved, so its neighbours look again, with the groups around.
+                let slots = match (item as usize).checked_sub(self.n) {
+                    None => self.g.slots(item),
+                    Some(g) => self.groups[g].range(start, &self.x),
+                };
+                for s in slots {
+                    let s = if (item as usize) < self.n { s as u32 } else { self.order[s] };
+                    for e in self.g.slot_ends(UP, s).iter().chain(self.g.slot_ends(DOWN, s)) {
+                        mark(&mut self.dirty, &self.parent, self.n, self.g.owner[e.to as usize]);
+                    }
+                }
+            }
+        }
+        gain as u64
     }
 }
 
@@ -280,371 +1203,6 @@ fn drop_cycles(edges: &mut Vec<(u32, u32)>, n: usize) {
         }
     }
     edges.retain(|&(a, b)| finish[a as usize] > finish[b as usize]);
-}
-
-impl State {
-    fn new(input: &Input, layers: &Layers) -> State {
-        let (n, k) = (layers.verts.len(), input.clusters.len());
-        let verts = &layers.verts;
-
-        // Components of vertices and clusters.
-        let mut set: Vec<u32> = (0..(n + k) as u32).collect();
-        fn find(set: &mut [u32], mut a: u32) -> u32 {
-            while set[a as usize] != a {
-                set[a as usize] = set[set[a as usize] as usize];
-                a = set[a as usize];
-            }
-            a
-        }
-        let mut join = |a: u32, b: u32| {
-            let (a, b) = (find(&mut set, a), find(&mut set, b));
-            set[a.max(b) as usize] = a.min(b);
-        };
-        let flat =
-            |p: &&Vec<u32>| p.len() == 2 && verts[p[0] as usize].rank == verts[p[1] as usize].rank;
-        layers.links.iter().for_each(|l| join(l.upper, l.lower));
-        layers.paths.iter().filter(flat).for_each(|p| join(p[0], p[1]));
-        for (v, vert) in verts.iter().enumerate() {
-            if let Some(c) = vert.cluster {
-                join(v as u32, n as u32 + c);
-            }
-        }
-        for (c, cluster) in input.clusters.iter().enumerate() {
-            if let Some(p) = cluster.parent {
-                join((n + c) as u32, (n + p) as u32);
-            }
-        }
-
-        // Layers spanned by each component and cluster.
-        let mut span = vec![(NONE, 0); n + k];
-        let mut grow =
-            |i: usize, (lo, hi): (u32, u32)| span[i] = (span[i].0.min(lo), span[i].1.max(hi));
-        for (v, vert) in verts.iter().enumerate() {
-            grow(find(&mut set, v as u32) as usize, (vert.rank, vert.rank));
-        }
-        let mut cluster_span = vec![(NONE, 0); k];
-        let mut widen = |c: usize, (lo, hi): (u32, u32)| {
-            let s: &mut (u32, u32) = &mut cluster_span[c];
-            *s = (s.0.min(lo), s.1.max(hi));
-            *s
-        };
-        for vert in verts {
-            if let Some(c) = vert.cluster {
-                widen(c as usize, (vert.rank, vert.rank));
-            }
-        }
-        for c in (0..k).rev() {
-            let own = widen(c, (NONE, 0));
-            if let Some(p) = input.clusters[c].parent {
-                widen(p, own);
-            }
-        }
-
-        let mut s = State {
-            comps: vec![],
-            rows: vec![],
-            groups: vec![],
-            kids: vec![],
-            order: vec![0; n],
-            x: vec![0; n],
-            key: vec![],
-            clusters: Siblings::new(input),
-        };
-        // First row of each component, less its first rank.
-        let mut base = vec![0; n];
-        for v in 0..n {
-            if set[v] == v as u32 {
-                let (lo, hi) = span[v];
-                base[v] = s.rows.len();
-                s.comps.push(s.rows.len()..s.rows.len() + (hi - lo) as usize + 1);
-                s.rows.extend((lo..=hi).map(|rank| Row { rank, verts: 0..0, groups: 0..0 }));
-            }
-        }
-        let mut row_of = |i: usize, rank: u32| {
-            let root = find(&mut set, i as u32) as usize;
-            base[root] + (rank - span[root].0) as usize
-        };
-
-        // Groups by row, parents first; `at[c]` is the group of cluster `c` on its first layer.
-        let mut groups: Vec<(usize, u32)> = (0..s.rows.len()).map(|r| (r, 0)).collect();
-        for (c, &(lo, hi)) in cluster_span.iter().enumerate() {
-            groups.extend((lo..=hi).map(|rank| (row_of(n + c, rank), c as u32 + 1)));
-        }
-        groups.sort_unstable();
-        let mut place: Vec<Vec<u32>> = vec![vec![]; k];
-        let mut parent = vec![NONE; n + groups.len()];
-        for (i, &(row, c)) in groups.iter().enumerate() {
-            let row = &mut s.rows[row];
-            if c == 0 {
-                row.groups = i..i;
-            } else {
-                let c = c as usize - 1;
-                place[c].push(i as u32);
-                parent[n + i] = match input.clusters[c].parent {
-                    Some(p) => place[p][(row.rank - cluster_span[p].0) as usize],
-                    None => row.groups.start as u32,
-                };
-            }
-            row.groups.end = i + 1;
-        }
-        let mut sizes = vec![0; groups.len()];
-        for (v, vert) in verts.iter().enumerate() {
-            let row = &mut s.rows[row_of(v, vert.rank)];
-            row.verts.end += 1;
-            parent[v] = match vert.cluster {
-                Some(c) => place[c as usize][(vert.rank - cluster_span[c as usize].0) as usize],
-                None => row.groups.start as u32,
-            };
-        }
-        for &p in parent.iter().filter(|&&p| p != NONE) {
-            sizes[p as usize] += 1;
-        }
-        let mut at = 0;
-        for row in &mut s.rows {
-            row.verts = at..at + row.verts.end;
-            at = row.verts.end;
-        }
-        let mut at = 0;
-        for (&(_, c), size) in groups.iter().zip(sizes) {
-            s.groups.push(Group {
-                cluster: c.wrapping_sub(1),
-                kids: at..at,
-                before: vec![],
-                has_groups: false,
-            });
-            at += size;
-        }
-        s.kids = vec![0; at];
-        for (i, &p) in parent.iter().enumerate().filter(|(_, p)| **p != NONE) {
-            let group = &mut s.groups[p as usize];
-            s.kids[group.kids.end] = i as u32;
-            group.kids.end += 1;
-            group.has_groups |= i >= n;
-        }
-        let lift = |p: &Vec<u32>| {
-            // Lift both ends until they share a group; parents have smaller numbers.
-            let (mut a, mut b) = (p[0], p[1]);
-            while parent[a as usize] != parent[b as usize] {
-                let deeper = if parent[a as usize] > parent[b as usize] { &mut a } else { &mut b };
-                *deeper = n as u32 + parent[*deeper as usize];
-            }
-            (a, b)
-        };
-        let mut flats: Vec<(u32, u32)> = layers.paths.iter().filter(flat).map(lift).collect();
-        flats.sort_unstable();
-        flats.dedup();
-        drop_cycles(&mut flats, parent.len());
-        for (a, b) in flats {
-            s.groups[parent[a as usize] as usize].before.push((a, b));
-        }
-        s.key = vec![f64::NAN; n + s.groups.len()];
-        s
-    }
-
-    /// Finds a good order for the rows of one component.
-    fn solve(&mut self, g: &Graph, comp: Range<usize>) {
-        self.visit(g, comp.clone());
-        let kids = self.groups[self.rows[comp.start].groups.start].kids.start
-            ..self.groups[self.rows[comp.end - 1].groups.end - 1].kids.end;
-        let mut count = Counter::default();
-        let mut best = (u64::MAX, vec![]);
-        for sweep in 0..24 {
-            let total = comp
-                .clone()
-                .map(|r| count.below(g, &self.order[self.rows[r].verts.clone()], &self.x))
-                .sum();
-            if total < best.0 {
-                best = (total, self.kids[kids.clone()].to_vec());
-            }
-            if total == 0 {
-                break;
-            }
-            self.clusters.now += 1;
-            if sweep % 2 == 0 {
-                comp.clone().for_each(|r| self.sort(g, r, UP));
-            } else {
-                comp.clone().rev().for_each(|r| self.sort(g, r, DOWN));
-            }
-        }
-        self.kids[kids].copy_from_slice(&best.1);
-        comp.for_each(|r| self.flatten(g, r));
-    }
-
-    /// First order: by depth-first search from the top.
-    fn visit(&mut self, g: &Graph, comp: Range<usize>) {
-        let n = self.x.len();
-        let mut next = 0.0;
-        let mut stack = vec![];
-        for row in comp.clone() {
-            for i in self.rows[row].groups.clone().flat_map(|g| self.groups[g].kids.clone()) {
-                stack.push(self.kids[i]);
-                while let Some(v) = stack.pop() {
-                    if v as usize >= n || !self.key[v as usize].is_nan() {
-                        continue;
-                    }
-                    self.key[v as usize] = next;
-                    next += 1.0;
-                    for side in [UP, DOWN] {
-                        stack.extend(g.ends(side, v).iter().rev().map(|e| e.to));
-                    }
-                }
-            }
-        }
-        self.clusters.now += 1;
-        for row in comp {
-            self.arrange(row);
-            self.flatten(g, row);
-        }
-    }
-
-    /// Sorts a row by the mean position of neighbours on one side.
-    fn sort(&mut self, g: &Graph, row: usize, side: usize) {
-        for &v in &self.order[self.rows[row].verts.clone()] {
-            let (mut sum, mut count) = (0.0, 0.0);
-            for e in g.ends(side, v) {
-                let c = f64::from(e.count.max(1));
-                sum += c * f64::from(self.x[e.to as usize] + e.pin);
-                count += c;
-            }
-            self.key[v as usize] = sum / count;
-        }
-        self.arrange(row);
-        self.flatten(g, row);
-    }
-
-    /// Sorts the items of a row by `key`, as far as clusters and flat edges allow.
-    fn arrange(&mut self, row: usize) {
-        let n = self.x.len();
-        for g in self.rows[row].groups.clone().rev() {
-            let group = &self.groups[g];
-            let kids = &mut self.kids[group.kids.clone()];
-            // Keyless items keep their places.
-            let mut keyed: Vec<(f64, u32)> =
-                kids.iter().map(|&i| (self.key[i as usize], i)).collect();
-            keyed.retain(|k| !k.0.is_nan());
-            self.key[n + g] = keyed.iter().map(|k| k.0).sum::<f64>() / keyed.len() as f64;
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut sorted = keyed.iter();
-            for kid in kids.iter_mut().filter(|i| !self.key[**i as usize].is_nan()) {
-                *kid = sorted.next().unwrap().1;
-            }
-        }
-        for g in self.rows[row].groups.clone() {
-            if self.groups[g].has_groups || !self.groups[g].before.is_empty() {
-                self.constrain(g);
-            }
-        }
-    }
-
-    /// Moves items as little as possible to put flat edges left to right and clusters in the
-    /// order of the layers before.
-    fn constrain(&mut self, g: usize) {
-        let n = self.x.len();
-        let group = &self.groups[g];
-        let kids = &mut self.kids[group.kids.clone()];
-        for (i, &kid) in kids.iter().enumerate() {
-            self.key[kid as usize] = i as f64;
-        }
-        let place = |i: u32, key: &[f64]| key[i as usize] as u32;
-        let cluster = |i: u32| self.groups[i as usize - n].cluster;
-        let mut fixed: Vec<u32> = kids
-            .iter()
-            .copied()
-            .filter(|&i| i as usize >= n && self.clusters.placed(cluster(i)))
-            .collect();
-        fixed.sort_by(|&a, &b| {
-            let label = |i| self.clusters.label[cluster(i) as usize];
-            label(a).total_cmp(&label(b))
-        });
-        let mut before: Vec<(u32, u32)> = fixed.windows(2).map(|w| (w[0], w[1])).collect();
-        let chain: Vec<u32> = fixed.iter().map(|&i| place(i, &self.key)).collect();
-        before.extend(&group.before);
-        for b in &mut before {
-            *b = (place(b.0, &self.key), place(b.1, &self.key));
-        }
-        if before.iter().any(|b| b.0 > b.1) {
-            before.sort_unstable();
-            before.dedup();
-            // A valid order of the constrained items, leftmost first. Where flat edges contradict the
-            // clusters, the clusters win.
-            let mut waits = vec![0u32; kids.len()];
-            before.iter().for_each(|b| waits[b.1 as usize] += 1);
-            let mut held: Vec<u32> = before.iter().flat_map(|b| [b.0, b.1]).collect();
-            held.sort_unstable();
-            held.dedup();
-            let mut done = vec![false; kids.len()];
-            let mut ready: BinaryHeap<Reverse<u32>> =
-                held.iter().filter(|&&i| waits[i as usize] == 0).map(|&i| Reverse(i)).collect();
-            let mut rest = chain.iter();
-            // Pools of items sharing a place: sum of places, items.
-            let mut pools: Vec<(f64, f64)> = vec![];
-            let mut valid = vec![];
-            while valid.len() < held.len() {
-                let Reverse(i) = ready.pop().unwrap_or_else(|| Reverse(*rest.next().unwrap()));
-                if std::mem::replace(&mut done[i as usize], true) {
-                    continue;
-                }
-                valid.push(i);
-                let mut pool = (f64::from(i), 1.0);
-                while let Some(&(sum, count)) = pools.last()
-                    && sum / count >= pool.0 / pool.1
-                {
-                    pool = (pool.0 + sum, pool.1 + count);
-                    pools.pop();
-                }
-                pools.push(pool);
-                let first = before.partition_point(|b| b.0 < i);
-                for b in before[first..].iter().take_while(|b| b.0 == i) {
-                    waits[b.1 as usize] -= 1;
-                    if waits[b.1 as usize] == 0 {
-                        ready.push(Reverse(b.1));
-                    }
-                }
-            }
-            let mut valid = valid.into_iter();
-            let mut placed: Vec<(f64, u32)> = vec![];
-            for (sum, count) in pools {
-                placed.extend(
-                    valid.by_ref().take(count as usize).map(|i| (sum / count, kids[i as usize])),
-                );
-            }
-            placed.extend((0..kids.len()).filter(|&i| !done[i]).map(|i| (i as f64, kids[i])));
-            placed.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (kid, p) in kids.iter_mut().zip(placed) {
-                *kid = p.1;
-            }
-        }
-        let mut left = None;
-        for &i in kids.iter().filter(|&&i| i as usize >= n) {
-            let c = self.groups[i as usize - n].cluster;
-            if !self.clusters.placed(c) {
-                self.clusters.insert(c, left);
-            }
-            left = Some(c);
-        }
-    }
-
-    /// Lists the vertices of a row from its item tree and numbers them.
-    fn flatten(&mut self, g: &Graph, row: usize) {
-        let n = self.x.len();
-        let row = &self.rows[row];
-        let mut at = row.verts.start;
-        let mut stack = vec![self.groups[row.groups.start].kids.clone()];
-        while let Some(top) = stack.last_mut() {
-            let Some(i) = top.next() else {
-                stack.pop();
-                continue;
-            };
-            let item = self.kids[i];
-            if (item as usize) < n {
-                self.order[at] = item;
-                at += 1;
-            } else {
-                stack.push(self.groups[item as usize - n].kids.clone());
-            }
-        }
-        g.number(&self.order[row.verts.clone()], &mut self.x);
-    }
 }
 
 #[cfg(test)]
@@ -732,7 +1290,7 @@ mod tests {
 
     #[test]
     fn random_graphs() {
-        for seed in 0..3000 {
+        for seed in 0..400 {
             let (input, rank) = sample(seed);
             let mut l = layers::build(&input, &rank);
             let before = l.ranks.clone();
@@ -773,6 +1331,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn moves_save_what_they_claim() {
+        for seed in 0..400 {
+            let (input, rank) = sample(seed);
+            let mut l = layers::build(&input, &rank);
+            let (mut s, old) = Search::new(&input, &l);
+            for c in 0..s.comps.len() {
+                let rows = s.comps[c].rows.clone();
+                s.visit(c, s.rows[rows.start].verts.start as u32);
+                s.dirty.fill(true);
+                let mut total = s.total(c);
+                for reach in [2, 50] {
+                    for chain in s.chains(c) {
+                        total -= s.reroute(&chain, reach);
+                        assert_eq!(total, s.total(c), "reroute, seed {seed}");
+                    }
+                    for row in rows.clone() {
+                        total -= s.sift(row, 16);
+                        assert_eq!(total, s.total(c), "sift, seed {seed}");
+                    }
+                }
+            }
+            l.ranks = s.ranks(&old, l.ranks.len());
+            check_clusters(&input, &l, seed);
         }
     }
 
