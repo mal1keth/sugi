@@ -14,7 +14,7 @@ pub fn assign(input: &Input) -> Vec<i64> {
     let n = input.nodes.len();
     let count = n + 2 + 2 * input.clusters.len();
     let (var, edges, arcs) = constraints(input);
-    let turned = |place: Vec<usize>| {
+    let turned = |place: &[usize]| {
         let mut arcs = arcs.clone();
         let mut any = false;
         for a in arcs[..edges].iter_mut().filter(|a| place[a.u as usize] > place[a.v as usize]) {
@@ -27,9 +27,14 @@ pub fn assign(input: &Input) -> Vec<i64> {
     };
     // Depth-first order keeps the first node of a cycle on top, as readers expect, but can stretch
     // a tangled graph to many times the height it needs.
-    let mut best = turned(depth_first(n + 2, &arcs[..edges]));
+    let place = depth_first(n + 2, &arcs[..edges]);
+    let mut best = turned(&place);
     if best.1 {
-        let other = turned(greedy(n + 2, &arcs[..edges]));
+        // Only edges on a cycle may turn: the component of a node comes before its greedy place.
+        let part = components(&place, &arcs[..edges]);
+        let place = greedy(n + 2, &arcs[..edges]);
+        let place: Vec<_> = part.iter().zip(&place).map(|(c, p)| c * (n + 2) + p).collect();
+        let other = turned(&place);
         if other.0 * 4 < best.0 * 3 {
             best = other;
         }
@@ -157,17 +162,37 @@ fn depth_first(n: usize, arcs: &[Arc]) -> Vec<usize> {
     place
 }
 
+/// Numbers the strongly connected component of each node so that arcs between components lead to
+/// higher numbers (Kosaraju). `place` is the depth-first order.
+fn components(place: &[usize], arcs: &[Arc]) -> Vec<usize> {
+    let n = place.len();
+    let back: Vec<Arc> = arcs.iter().map(|a| Arc { u: a.v, v: a.u, ..*a }).collect();
+    let into = leaving(n, &back);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by_key(|&v| place[v]);
+    let mut part = vec![usize::MAX; n];
+    let mut stack = Vec::new();
+    for (number, &root) in order.iter().enumerate() {
+        stack.push(root);
+        while let Some(v) = stack.pop() {
+            if part[v] == usize::MAX {
+                part[v] = number;
+                stack.extend(into[v].iter().map(|&i| back[i as usize].v as usize));
+            }
+        }
+    }
+    part
+}
+
 /// Places in an order with little weight leading back (Eades, Lin and Smyth): sources go first,
 /// sinks last, and when neither is left, the node with the most weight out over weight in.
 fn greedy(n: usize, arcs: &[Arc]) -> Vec<usize> {
     let touching = touching(n, arcs);
-    // Weight in and out from nodes without a place. Even an edge without weight counts, or the
-    // top rank could end up below it.
-    let weight = |a: &Arc| a.over + 1;
+    // Weight in and out from nodes without a place.
     let mut sums = vec![(0, 0); n];
     for a in arcs {
-        sums[a.v as usize].0 += weight(a);
-        sums[a.u as usize].1 += weight(a);
+        sums[a.v as usize].0 += a.over;
+        sums[a.u as usize].1 += a.over;
     }
     let is_end = |s: (i64, i64)| s.0 == 0 || s.1 == 0;
     let mut ends: Vec<usize> = (0..n).rev().filter(|&v| is_end(sums[v])).collect();
@@ -194,9 +219,9 @@ fn greedy(n: usize, arcs: &[Arc]) -> Vec<usize> {
             }
             rest.remove(&(sums[w].0 - sums[w].1, w));
             if a.v as usize == w {
-                sums[w].0 -= weight(a);
+                sums[w].0 -= a.over;
             } else {
-                sums[w].1 -= weight(a);
+                sums[w].1 -= a.over;
             }
             rest.insert((sums[w].0 - sums[w].1, w));
             if is_end(sums[w]) {
@@ -320,6 +345,19 @@ mod tests {
         g.edges[1].constraint = false;
         assert_eq!(assign(&g), [0, 1, 0]);
         assert_eq!(assign(&graph(0, &[])), []);
+    }
+
+    #[test]
+    fn only_edges_on_cycles_point_up() {
+        let cycles = [(2, 5), (5, 2), (6, 7), (7, 6)];
+        let rest = [(0, 1), (2, 3), (4, 5), (6, 0), (0, 4), (0, 2), (8, 3)];
+        // In this order the greedy walk is chosen.
+        let edges = [
+            rest[0], rest[1], rest[2], rest[3], cycles[1], rest[4], cycles[2], cycles[0],
+            cycles[3], rest[5], rest[6],
+        ];
+        let x = assign(&graph(9, &edges.map(|(u, v)| (u, v, 1))));
+        assert!(rest.iter().all(|&(u, v)| x[u] < x[v]), "{x:?}");
     }
 
     #[test]
