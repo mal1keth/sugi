@@ -84,9 +84,9 @@ pub fn solve(n: usize, arcs: &[Arc]) -> Vec<i64> {
         set[u.max(v)] = u.min(v);
     }
     let mut min = vec![i64::MAX; n];
-    for v in 0..n {
+    for (v, node) in t.nodes.iter().enumerate().take(n) {
         let root = find(&mut set, v);
-        min[root] = min[root].min(t.nodes[v].x);
+        min[root] = min[root].min(node.x);
     }
     let mut x = vec![0; n];
     for v in 0..n {
