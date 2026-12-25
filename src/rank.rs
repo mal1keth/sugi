@@ -14,27 +14,29 @@ pub fn assign(input: &Input) -> Vec<i64> {
     let n = input.nodes.len();
     let count = n + 2 + 2 * input.clusters.len();
     let (var, edges, arcs) = constraints(input);
-    let attempt = |place: Vec<usize>| {
+    let turned = |place: Vec<usize>| {
         let mut arcs = arcs.clone();
-        let mut turned = false;
+        let mut any = false;
         for a in arcs[..edges].iter_mut().filter(|a| place[a.u as usize] > place[a.v as usize]) {
             (a.u, a.v) = (a.v, a.u);
-            turned = true;
+            any = true;
         }
-        let x = solve_by_level(count, &arcs);
-        let length = |a: &Arc| a.over as i128 * (x[a.v as usize] - x[a.u as usize]) as i128;
-        (arcs.iter().map(length).sum::<i128>(), turned, x, arcs)
+        let level = levels(count, &arcs);
+        let length = |a: &Arc| a.over as i128 * (level[a.v as usize] - level[a.u as usize]) as i128;
+        (arcs.iter().map(length).sum::<i128>(), any, level, arcs)
     };
     // Depth-first order keeps the first node of a cycle on top, as readers expect, but can stretch
     // a tangled graph to many times the height it needs.
-    let mut best = attempt(depth_first(n + 2, &arcs[..edges]));
+    let mut best = turned(depth_first(n + 2, &arcs[..edges]));
     if best.1 {
-        let other = attempt(greedy(n + 2, &arcs[..edges]));
+        let other = turned(greedy(n + 2, &arcs[..edges]));
         if other.0 * 4 < best.0 * 3 {
             best = other;
         }
     }
-    let (_, _, mut x, arcs) = best;
+    let (_, _, level, arcs) = best;
+    let arcs = nearby(count, &arcs);
+    let mut x = solve(count, &arcs, Some(&level));
     balance(&mut x, &var[..n], &arcs);
     (0..n).map(|v| x[var[v]]).collect()
 }
@@ -214,30 +216,49 @@ fn greedy(n: usize, arcs: &[Arc]) -> Vec<usize> {
     place
 }
 
-/// Solves with arcs sorted by longest path from a source, which also is a first guess.
-fn solve_by_level(n: usize, arcs: &[Arc]) -> Vec<i64> {
+/// Longest path from a source to each variable.
+fn levels(n: usize, arcs: &[Arc]) -> Vec<i64> {
     let out = leaving(n, arcs);
     let mut waiting = vec![0u32; n];
     arcs.iter().for_each(|a| waiting[a.v as usize] += 1);
-    let mut order: Vec<usize> = (0..n).filter(|&v| waiting[v] == 0).collect();
+    let mut ready: Vec<usize> = (0..n).filter(|&v| waiting[v] == 0).collect();
     let mut level = vec![0; n];
-    let mut at = 0;
-    while at < order.len() {
-        let u = order[at];
-        at += 1;
+    while let Some(u) = ready.pop() {
         for &i in &out[u] {
             let a = &arcs[i as usize];
             let v = a.v as usize;
             level[v] = level[v].max(level[u] + a.len);
             waiting[v] -= 1;
             if waiting[v] == 0 {
-                order.push(v);
+                ready.push(v);
             }
         }
     }
-    let mut arcs = arcs.to_vec();
-    arcs.sort_by_key(|a| level[a.u as usize]);
-    solve(n, &arcs, Some(&level))
+    level
+}
+
+/// The arcs as a depth-first walk along them in either direction completes them, so that those
+/// close in the graph are close in the list. `solve` is fastest on such lists.
+fn nearby(n: usize, arcs: &[Arc]) -> Vec<Arc> {
+    let touching = touching(n, arcs);
+    let mut list = Vec::with_capacity(arcs.len());
+    let mut seen = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).rev().collect();
+    while let Some(u) = stack.pop() {
+        if std::mem::replace(&mut seen[u], true) {
+            continue;
+        }
+        for &i in &touching[u] {
+            let a = arcs[i as usize];
+            let w = (a.u ^ a.v) as usize ^ u;
+            if seen[w] {
+                list.push(a);
+            } else {
+                stack.push(w);
+            }
+        }
+    }
+    list
 }
 
 /// Moves nodes that cost the same anywhere within some range to its least crowded rank.
