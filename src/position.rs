@@ -136,7 +136,9 @@ fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>, Vec<Span>) {
 /// Sweeps over all rows for a first guess.
 const ROUNDS: usize = 16;
 /// Largest problem that is solved exactly.
-const EXACT: usize = 50_000;
+const EXACT: usize = 100_000;
+/// Beyond any drawing.
+const FAR: i64 = 1 << 40;
 
 /// Centre of each vertex, and the left and right border of each cluster.
 ///
@@ -162,11 +164,14 @@ fn columns(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
         })
         .expect("rows alone have no cycles");
     let mut sweeper = Sweeper::new(n, &arcs, first, base);
-    let mut x = vec![i64::MIN; n];
+    let mut x = vec![0; n];
     sweeper.guess(&mut x[..verts]);
     order.repair(&mut x, verts);
+    sweeper.fit(&mut x, false);
     if n <= EXACT {
         x = solve(n, &arcs, Some(&x));
+    } else if n > verts {
+        sweeper.relax(&mut x);
     }
     sweeper.balance(&mut x);
     let borders = x[verts..].as_chunks().0.iter().map(|&[l, r]| (l as f64, r as f64)).collect();
@@ -318,21 +323,25 @@ impl Order {
         self.first[u as usize] as usize..self.first[u as usize + 1] as usize
     }
 
-    /// Pushes variables right until every arc holds. Borders (from `borders` on) start at
-    /// `i64::MIN` and end up tight around their content.
+    /// Moves variables apart until every arc holds: halfway between pushing to the right only and
+    /// to the left only. Forgets the places of borders (all from `borders` on).
     fn repair(&self, x: &mut [i64], borders: usize) {
+        let (mut left, mut right) = (x.to_vec(), x.to_vec());
+        left[borders..].fill(FAR);
+        right[borders..].fill(-FAR);
         for &u in &self.order {
             for &(v, len) in &self.next[self.range(u)] {
-                x[v as usize] = x[v as usize].max(x[u as usize].saturating_add(len));
+                right[v as usize] = right[v as usize].max(right[u as usize] + len);
             }
         }
-        for &u in self.order.iter().rev().filter(|&&u| u as usize >= borders) {
-            let limit = self.next[self.range(u)].iter().map(|&(v, len)| x[v as usize] - len);
-            if (u as usize - borders).is_multiple_of(2) {
-                x[u as usize] = limit.min().unwrap_or(0);
+        for &u in self.order.iter().rev() {
+            for &(v, len) in &self.next[self.range(u)] {
+                left[u as usize] = left[u as usize].min(left[v as usize] - len);
             }
         }
-        x.iter_mut().filter(|x| **x == i64::MIN).for_each(|x| *x = 0);
+        for ((x, l), r) in x.iter_mut().zip(left).zip(right) {
+            *x = (l + r).div_euclid(2);
+        }
     }
 }
 
@@ -342,7 +351,8 @@ struct Sweeper {
     first: Vec<usize>,
     /// Least distance of each variable from the start of its row.
     base: Vec<i64>,
-    /// Terms tying each variable to the rows above, below, and to its own row or a border.
+    /// Terms tying each variable to the rows above, below, and to its own row; and all those
+    /// with a border.
     up: Ends,
     down: Ends,
     level: Ends,
@@ -360,18 +370,19 @@ impl Sweeper {
         let side = |want: fn(i32, i32) -> bool| {
             let row = |v: u32| row[v as usize];
             // Distances within a row are in `base`.
-            let terms = arcs.iter().filter(|a| row(a.u) != row(a.v) || a.under < HARD);
+            let within = |a: &Arc| row(a.u) == row(a.v) && row(a.u) >= 0;
+            let terms = arcs.iter().filter(|a| !within(a) || a.under < HARD);
             let terms = terms.flat_map(|a| {
                 let behind = Term { to: a.u, off: a.len, over: a.over, under: a.under };
                 let ahead = Term { to: a.v, off: -a.len, over: a.under, under: a.over };
                 [(a.v, behind), (a.u, ahead)]
             });
-            Ends::new(n, terms.filter(move |(v, t)| row(*v) >= 0 && want(row(*v), row(t.to))))
+            Ends::new(n, terms.filter(move |(v, t)| want(row(*v), row(t.to))))
         };
         Sweeper {
             up: side(|v, to| to >= 0 && to < v),
-            down: side(|v, to| to > v),
-            level: side(|v, to| to < 0 || to == v),
+            down: side(|v, to| v >= 0 && to > v),
+            level: side(|v, to| v < 0 || to < 0 || to == v),
             first,
             base,
             heap: BinaryHeap::new(),
@@ -386,14 +397,11 @@ impl Sweeper {
         let rows = self.first.len() - 1;
         let mut best = (i64::MAX, Vec::new());
         for round in 0..ROUNDS {
-            for i in 0..rows {
+            for r in 0..rows {
                 if round % 2 == 0 {
-                    self.settle(i, [ROUNDS, round, 0], 1, x);
-                    x[self.first[i]..self.first[i + 1]].copy_from_slice(&self.out);
+                    self.shift(r, [ROUNDS, round, 0, 0], x);
                 } else {
-                    let r = rows - 1 - i;
-                    self.settle(r, [round, ROUNDS, 0], 1, x);
-                    x[self.first[r]..self.first[r + 1]].copy_from_slice(&self.out);
+                    self.shift(rows - 1 - r, [round, ROUNDS, 0, 0], x);
                 }
             }
             let cost = (0..x.len()).map(|v| cost(self.up.of(v), x[v], x)).sum();
@@ -404,14 +412,33 @@ impl Sweeper {
         x.copy_from_slice(&best.1);
     }
 
+    /// Improves a layout with clusters, giving their borders some slack between sweeps. Vertices
+    /// that gain nothing stay.
+    fn relax(&mut self, x: &mut [i64]) {
+        let rows = self.first.len() - 1;
+        for _ in 0..ROUNDS / 2 {
+            self.fit(x, true);
+            for r in (0..rows).chain((0..rows).rev()) {
+                self.shift(r, [8, 8, 8, 1], x);
+            }
+        }
+        self.fit(x, false);
+    }
+
+    /// Moves row `r` to a best place.
+    fn shift(&mut self, r: usize, scale: [usize; 4], x: &mut [i64]) {
+        self.settle(r, scale, 1, x);
+        x[self.first[r]..self.first[r + 1]].copy_from_slice(&self.out);
+    }
+
     /// Centres vertices that can move at no cost, and saves what single rows still can.
     fn balance(&mut self, x: &mut [i64]) {
         let rows = self.first.len() - 1;
         for r in (0..rows).chain((0..rows).rev()) {
             // Halfway between the leftmost and the rightmost optimum is one, too.
-            self.settle(r, [1; 3], 1, x);
+            self.settle(r, [1, 1, 1, 0], 1, x);
             let left = std::mem::take(&mut self.out);
-            self.settle(r, [1; 3], -1, x);
+            self.settle(r, [1, 1, 1, 0], -1, x);
             for (right, left) in self.out.iter_mut().zip(left) {
                 *right = (left + *right).div_euclid(2);
             }
@@ -430,20 +457,45 @@ impl Sweeper {
         }
     }
 
+    /// Fits cluster borders around their content, or `loose`ly halfway to what is outside.
+    fn fit(&self, x: &mut [i64], loose: bool) {
+        for b in (self.base.len()..x.len()).rev() {
+            let (mut low, mut high) = (-FAR, FAR);
+            for t in self.level.of(b) {
+                let to = x[t.to as usize] + t.off;
+                if t.under >= HARD {
+                    low = low.max(to);
+                }
+                if t.over >= HARD {
+                    high = high.min(to);
+                }
+            }
+            x[b] = match (b - self.base.len()) % 2 {
+                // Clusters without content have no terms.
+                _ if loose || high - low == 2 * FAR => (low + high) / 2,
+                0 => high,
+                _ => low,
+            };
+        }
+    }
+
     /// Finds the best places for row `r` given all other variables, keeping order and distances.
-    /// `scale` weighs terms up, down and level. Of equal optima takes the leftmost, or the
-    /// rightmost if `s` is -1.
+    /// `scale` weighs terms up, down and level, and staying put. Of equal optima takes the
+    /// leftmost, or the rightmost if `s` is -1.
     ///
     /// Isotonic L1 regression, walking the row along `s`: `heap` holds the breakpoints left of
     /// the optimum of the least cost so far as a function of the last place.
-    fn settle(&mut self, r: usize, scale: [usize; 3], s: i64, x: &[i64]) {
+    fn settle(&mut self, r: usize, scale: [usize; 4], s: i64, x: &[i64]) {
         let row = self.first[r]..self.first[r + 1];
         let sides = [(&self.up, scale[0]), (&self.down, scale[1]), (&self.level, scale[2])];
         self.heap.clear();
         self.out.clear();
         let nth = |i: usize| if s > 0 { row.start + i } else { row.end - 1 - i };
         for v in (0..row.len()).map(nth) {
-            let mut pull = 0;
+            let mut pull = scale[3] as i64;
+            if pull > 0 {
+                self.heap.push((s * (x[v] - self.base[v]), 2 * pull));
+            }
             for (side, scale) in sides.iter().filter(|s| s.1 > 0) {
                 for t in side.of(v) {
                     let place = s * (x[t.to as usize] + t.off - self.base[v]);
