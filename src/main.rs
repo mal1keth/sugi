@@ -107,6 +107,9 @@ fn render(src: &str, o: &Options, out: &mut String) -> Result<(), String> {
     laps.end("parse");
     for g in &graphs {
         let scene = scene::build(g);
+        if o.verbose {
+            eprintln!("nodes {} edges {}", g.nodes.len(), g.edges.len());
+        }
         laps.end("size");
         let mut l = layout(&scene.input, &mut laps);
         scene.finish(&mut l);

@@ -229,6 +229,14 @@ pub fn text(out: &mut String, t: &Text, at: Pt, half: f64) {
     }
 }
 
+fn label(out: &mut String, l: &Label, at: Pt, half: f64, pen: &str) {
+    match l {
+        Label::Text(t) => text(out, t, at, half.max(t.size.0 / 2.0)),
+        Label::Record(f) => record(f, at, pen, out),
+        Label::Html(h) => h.draw(out, at),
+    }
+}
+
 /// Opens the group of an object and its link. The result closes them.
 fn open(
     out: &mut String,
@@ -269,10 +277,10 @@ fn open(
 }
 
 /// Where a label goes horizontally in `l..r`, by `labeljust`.
-fn justify(a: &Attrs, t: &Text, l: f64, r: f64) -> f64 {
+fn justify(a: &Attrs, t: &Label, l: f64, r: f64) -> f64 {
     match a.get(K::labeljust) {
-        Some("l") => l + 8.0 + t.size.0 / 2.0,
-        Some("r") => r - 8.0 - t.size.0 / 2.0,
+        Some("l") => l + 8.0 + t.size().0 / 2.0,
+        Some("r") => r - 8.0 - t.size().0 / 2.0,
         _ => (l + r) / 2.0,
     }
 }
@@ -318,9 +326,9 @@ pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
     let pen = plain_style.pen(root.get(K::bgcolor).unwrap_or("white"), "");
     rect(out, &pen, [-pad, -pad, l.size.0 + pad, l.size.1 + pad], false);
     if let Some(t) = &s.label {
-        let half = (t.size.1 + 8.0) / 2.0;
+        let half = (t.size().1 + 8.0) / 2.0;
         let y = if root.get(K::labelloc) == Some("t") { half } else { l.size.1 - half };
-        text(out, t, (justify(&root, t, 0.0, l.size.0), y), t.size.0 / 2.0);
+        label(out, t, (justify(&root, t, 0.0, l.size.0), y), 0.0, "");
     }
     for i in 0..s.clusters.len() {
         cluster(s, l, i, out);
@@ -335,7 +343,7 @@ pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
 }
 
 fn cluster(s: &Scene, l: &Layout, i: usize, out: &mut String) {
-    let (sub, label) = &s.clusters[i];
+    let (sub, title) = &s.clusters[i];
     let a = s.g.attrs(s.g.subs[*sub].attrs);
     let style = Style::new(&a);
     if style.invisible {
@@ -354,10 +362,10 @@ fn cluster(s: &Scene, l: &Layout, i: usize, out: &mut String) {
         _ => a.get(K::pencolor).or(color).unwrap_or("black"),
     };
     rect(out, &style.pen(fill, stroke), [x0, y0, x1, y1], style.rounded);
-    if let Some(t) = label {
-        let half = (t.size.1 + 8.0) / 2.0;
+    if let Some(t) = title {
+        let half = (t.size().1 + 8.0) / 2.0;
         let y = if a.get(K::labelloc) == Some("b") { y1 - half } else { y0 + half };
-        text(out, t, (justify(&a, t, x0, x1), y), t.size.0 / 2.0);
+        label(out, t, (justify(&a, t, x0, x1), y), 0.0, "");
     }
     out.push_str(close);
 }
@@ -379,16 +387,9 @@ fn node(s: &Scene, at: Pt, i: usize, out: &mut String) {
         _ => "",
     };
     outline(n, at, &style, fill, stroke, out);
-    match &n.label {
-        Label::Text(_) if point => (),
-        Label::Text(t) => {
-            let half = match n.shape.form {
-                Form::Box | Form::Note => (n.size.0 / 2.0 - 8.0).max(t.size.0 / 2.0),
-                _ => t.size.0 / 2.0,
-            };
-            text(out, t, at, half);
-        }
-        Label::Record(f) => record(f, at, &style.pen("", stroke), out),
+    if let (Some(l), false) = (&n.label, point) {
+        let half = if n.shape.form == Form::Box { n.size.0 / 2.0 - 8.0 } else { 0.0 };
+        label(out, l, at, half, &style.pen("", stroke));
     }
     out.push_str(close);
 }
@@ -502,7 +503,7 @@ fn draw_edge(s: &Scene, l: &Layout, i: usize, out: &mut String) {
         }
     }
     if let (Some(t), Some(p)) = (&s.edge_labels[i], l.labels[i]) {
-        text(out, t, p, t.size.0 / 2.0);
+        label(out, t, p, 0.0, "");
     }
     out.push_str(close);
 }

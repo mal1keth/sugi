@@ -1,20 +1,44 @@
 //! Turns a parsed graph into layout input, and a layout into output coordinates.
 use crate::{
+    html::Html,
     parse::{Attrs, Graph, K, Val, truthy},
     shape::{Field, Form, Rect, Shape, margin},
-    text::{Font, Text},
+    text::{Font, Names, Text},
     types::*,
 };
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 pub enum Label<'g> {
     Text(Text<'g>),
     Record(Field<'g>),
+    Html(Html<'g>),
+}
+
+impl<'g> Label<'g> {
+    /// `None` if empty.
+    pub fn new(v: Option<&'g Val<'g>>, font: Font<'g>, names: Names) -> Option<Label<'g>> {
+        let v = v.filter(|v| !v.text.is_empty())?;
+        if !v.html {
+            return Some(Label::Text(Text::new(&v.text, font, names)));
+        }
+        let mut h = Html::new(&v.text, font);
+        let (x, y) = (h.size().0 / 2.0, h.size().1 / 2.0);
+        h.place([-x, -y, x, y]);
+        Some(Label::Html(h))
+    }
+
+    pub fn size(&self) -> Pt {
+        match self {
+            Label::Text(t) => t.size,
+            Label::Record(f) => f.size(),
+            Label::Html(h) => h.size(),
+        }
+    }
 }
 
 pub struct NodeArt<'g> {
     pub shape: Shape,
-    pub label: Label<'g>,
+    pub label: Option<Label<'g>>,
     pub size: Pt,
 }
 
@@ -23,12 +47,12 @@ pub struct Scene<'g> {
     pub g: &'g Graph<'g>,
     pub input: Input,
     pub nodes: Vec<NodeArt<'g>>,
-    pub edge_labels: Vec<Option<Text<'g>>>,
+    pub edge_labels: Vec<Option<Label<'g>>>,
     /// Subgraph and label of each cluster.
-    pub clusters: Vec<(usize, Option<Text<'g>>)>,
+    pub clusters: Vec<(usize, Option<Label<'g>>)>,
     /// For `lhead` and `ltail`; empty unless `compound` is set.
     pub cluster_names: HashMap<&'g str, usize>,
-    pub label: Option<Text<'g>>,
+    pub label: Option<Label<'g>>,
     pub dir: Dir,
 }
 
@@ -77,14 +101,6 @@ impl Dir {
     }
 }
 
-fn label<'g>(
-    v: Option<&'g Val<'g>>,
-    font: Font<'g>,
-    names: crate::text::Names,
-) -> Option<Text<'g>> {
-    v.filter(|v| !v.text.is_empty()).map(|v| Text::new(&v.text, font, names))
-}
-
 pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
     let root = g.attrs(g.subs[0].attrs);
     let dir = match root.get(K::rankdir) {
@@ -118,7 +134,7 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
     let mut edge_labels = Vec::with_capacity(g.edges.len());
     for (i, e) in g.edges.iter().enumerate() {
         let a = g.attrs(e.attrs);
-        let text = label(a.val(K::label), Font::new(&a), &edge_names(g, i));
+        let text = Label::new(a.val(K::label), Font::new(&a), &edge_names(g, i));
         let int = |k, default: f64| a.num(k).unwrap_or(default).clamp(0.0, 1e6).round() as i64;
         input.edges.push(EdgeIn {
             tail: e.tail as usize,
@@ -128,7 +144,7 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
             constraint: a.flag(K::constraint, true),
             tail_port: port(&nodes[e.tail as usize], a.get(K::tailport), dir).0,
             head_port: port(&nodes[e.head as usize], a.get(K::headport), dir).0,
-            label: text.as_ref().map(|t| dir.size_in((t.size.0 + 2.0, t.size.1 + 2.0))),
+            label: text.as_ref().map(|t| dir.size_in((t.size().0 + 2.0, t.size().1 + 2.0))),
         });
         edge_labels.push(text);
     }
@@ -143,7 +159,7 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
         label: None,
         dir,
     };
-    scene.label = label(root.val(K::label), Font::new(&root), &sub_names(g, 0));
+    scene.label = Label::new(root.val(K::label), Font::new(&root), &sub_names(g, 0));
     scene.add_subgraphs();
     if root.flag(K::compound, false) {
         let names = scene.clusters.iter().enumerate().map(|(c, x)| (&*g.subs[x.0].name, c));
@@ -191,19 +207,20 @@ fn node<'g>(g: &'g Graph<'g>, n: usize, dir: Dir) -> NodeArt<'g> {
     let shape = Shape::new(&a);
     let font = Font::new(&a);
     let names = node_names(g, n);
-    let text = a.val(K::label).map_or("\\N", |v| &v.text);
-    if matches!(shape.form, Form::Record | Form::Mrecord) {
+    static NAME: Val = Val { text: Cow::Borrowed("\\N"), html: false };
+    let val = a.val(K::label).unwrap_or(&NAME);
+    if let (Form::Record | Form::Mrecord, false) = (&shape.form, val.html) {
         let across = !dir.sideways();
-        if let Some(mut f) = Field::parse(text, font, &names, &a, across) {
+        if let Some(mut f) = Field::parse(&val.text, font, &names, &a, across) {
             let size = shape.size(&a, f.size());
             let (x, y) = (size.0 / 2.0, size.1 / 2.0);
             f.place([-x, -y, x, y], across);
-            return NodeArt { shape, label: Label::Record(f), size };
+            return NodeArt { shape, label: Some(Label::Record(f)), size };
         }
     }
-    let label = Text::new(text, font, &names);
-    let size = shape.size(&a, if text.is_empty() { (0.0, 0.0) } else { label.size });
-    NodeArt { shape, label: Label::Text(label), size }
+    let label = Label::new(Some(val), font, &names);
+    let size = shape.size(&a, label.as_ref().map_or((0.0, 0.0), Label::size));
+    NodeArt { shape, label, size }
 }
 
 /// The layout port for `name`, `name:compass` or `compass`, and the area edges end at if it is
@@ -211,7 +228,8 @@ fn node<'g>(g: &'g Graph<'g>, n: usize, dir: Dir) -> NodeArt<'g> {
 pub fn port(node: &NodeArt, spec: Option<&str>, dir: Dir) -> (Port, Option<Rect>) {
     let Some(spec) = spec else { return (Port::default(), None) };
     let find = |name: &str| match &node.label {
-        Label::Record(f) => f.find(name),
+        Some(Label::Record(f)) => f.find(name),
+        Some(Label::Html(h)) => h.find(name),
         _ => None,
     };
     let (name, compass) = spec.split_once(':').unwrap_or((spec, ""));
@@ -275,14 +293,14 @@ impl<'g> Scene<'g> {
                 }
             }
             inside[i] = Some(c);
-            let text = label(a.val(K::label), Font::new(&a), &sub_names(g, i));
+            let text = Label::new(a.val(K::label), Font::new(&a), &sub_names(g, i));
             let (mx, my) = margin(&a).map_or((8.0, 8.0), |m| (m.0 / 72.0, m.1 / 72.0));
             let mut pad = [mx, my, mx, my];
             let mut min_width = 0.0;
             if let Some(t) = &text {
-                pad[if a.get(K::labelloc) == Some("b") { 3 } else { 1 }] += t.size.1 + 8.0;
+                pad[if a.get(K::labelloc) == Some("b") { 3 } else { 1 }] += t.size().1 + 8.0;
                 if !self.dir.sideways() {
-                    min_width = t.size.0 + 16.0;
+                    min_width = t.size().0 + 16.0;
                 }
             }
             self.clusters.push((i, text));
@@ -335,12 +353,12 @@ impl<'g> Scene<'g> {
         let mut size = (w0 * stretch.0, h0 * stretch.1);
         let mut shift = (0.0, 0.0);
         if let Some(t) = &self.label {
-            shift.0 = ((t.size.0 + 16.0 - size.0) / 2.0).max(0.0);
+            shift.0 = ((t.size().0 + 16.0 - size.0) / 2.0).max(0.0);
             size.0 += 2.0 * shift.0;
             if root.get(K::labelloc) == Some("t") {
-                shift.1 = t.size.1 + 8.0;
+                shift.1 = t.size().1 + 8.0;
             }
-            size.1 += t.size.1 + 8.0;
+            size.1 += t.size().1 + 8.0;
         }
         let out = |p: Pt| {
             let p = self.dir.out(h, p);

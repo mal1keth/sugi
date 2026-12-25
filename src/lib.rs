@@ -1,5 +1,6 @@
 //! Fast layered graph drawing. See `DESIGN.md`.
 pub mod draw;
+pub mod html;
 pub mod layers;
 pub mod order;
 pub mod parse;
