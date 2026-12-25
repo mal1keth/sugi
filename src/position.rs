@@ -133,6 +133,8 @@ fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>, Vec<Span>) {
     (y, bands, boxes)
 }
 
+/// Sweeps over all rows for a first guess.
+const ROUNDS: usize = 16;
 /// Largest problem that is solved exactly.
 const EXACT: usize = 4_000;
 
@@ -148,18 +150,20 @@ fn columns(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
             Order::new(n, &arcs).map(|order| (arcs, rows, order))
         })
         .expect("rows alone have no cycles");
-    let mut x = sweep(layers, &rows);
-    x.resize(n, i64::MIN);
+    let mut sweeper = Sweeper::new(layers, n, &arcs, &rows);
+    let mut x = vec![i64::MIN; n];
+    sweeper.guess(&mut x[..verts]);
     order.repair(&mut x, verts);
     if n <= EXACT {
         x = solve(n, &arcs, Some(&x));
     }
+    sweeper.balance(&mut x);
     let at = |v: usize| x[v] as f64;
     let borders = (verts..n).step_by(2).map(|b| (at(b), at(b + 1))).collect();
     ((0..verts).map(at).collect(), borders)
 }
 
-/// Vertices of a row, each with its least distance from the one before.
+/// Vertices of a row, each with its least distance from the first.
 type Row = Vec<(u32, i64)>;
 
 /// All terms of the x problem, hard ones first, and the rows they came from.
@@ -189,6 +193,7 @@ fn constraints(input: &Input, layers: &Layers, clusters: bool) -> (Vec<Arc>, Vec
     let mut seen = vec![false; input.clusters.len()];
     for rank in &layers.ranks {
         let mut row: Row = Vec::with_capacity(rank.len());
+        let mut base = 0;
         // Variable, extent to the right and cluster of what stands left of the gap.
         let mut a: Option<(u32, f64, Option<u32>)> = None;
         let mut slim = true;
@@ -198,7 +203,6 @@ fn constraints(input: &Input, layers: &Layers, clusters: bool) -> (Vec<Arc>, Vec
                 let home = verts[v].cluster.filter(|_| clusters);
                 (v as u32, verts[v].left + spread[v], home)
             });
-            let mut gap = 0;
             // Climb out of clusters until both sides share one. Parents have lower numbers.
             loop {
                 let (ca, cb) = (a.and_then(|a| a.2), b.and_then(|b| b.2));
@@ -208,11 +212,11 @@ fn constraints(input: &Input, layers: &Layers, clusters: bool) -> (Vec<Arc>, Vec
                 seen[c as usize] = true;
                 match (&mut a, &mut b) {
                     (Some(a), _) if ca > cb => {
-                        gap += apart(a.0, right(c), a.1 + cluster.pad[2]);
+                        base += apart(a.0, right(c), a.1 + cluster.pad[2]);
                         *a = (right(c), 0.0, home);
                     }
                     (_, Some(b)) => {
-                        gap += apart(left(c), b.0, b.1 + cluster.pad[0]);
+                        base += apart(left(c), b.0, b.1 + cluster.pad[0]);
                         *b = (left(c), 0.0, home);
                     }
                     _ => break,
@@ -221,10 +225,10 @@ fn constraints(input: &Input, layers: &Layers, clusters: bool) -> (Vec<Arc>, Vec
             let node = next.is_some_and(|v| matches!(verts[v].kind, Kind::Node(_)));
             if let (Some(a), Some(b)) = (a, b) {
                 let sep = if slim || !node { input.nodesep / 2.0 } else { input.nodesep };
-                gap += apart(a.0, b.0, a.1 + sep + b.1);
+                base += apart(a.0, b.0, a.1 + sep + b.1);
             }
             if let Some(v) = next {
-                row.push((v as u32, gap));
+                row.push((v as u32, base));
                 pos[v] = i;
                 a = Some((
                     v as u32,
@@ -323,121 +327,274 @@ impl Order {
     }
 }
 
-/// A good guess at x in linear time: each row in turn takes its best place given the row above
-/// (then below), several times over.
-fn sweep(layers: &Layers, rows: &[Row]) -> Vec<i64> {
-    let n = layers.verts.len();
-    let mut x = vec![0i64; n];
-    for row in rows {
-        let mut at = 0;
-        for &(v, gap) in row {
-            at += gap;
-            x[v as usize] = at;
-        }
-    }
-    let up = Ends::new(n, layers.links.iter().map(|l| (l.lower, l.upper, l.weight, l.du - l.dl)));
-    let down = Ends::new(n, layers.links.iter().map(|l| (l.upper, l.lower, l.weight, l.dl - l.du)));
-    let mut best = (i64::MAX, Vec::new());
-    let mut heap = BinaryHeap::new();
-    let mut low = Vec::new();
-    let last = rows.len().max(1) - 1;
-    let rounds: usize = std::env::var("ROUNDS").map_or(16, |r| r.parse().unwrap());
-    for round in 0..rounds {
-        for i in 0..rows.len() {
-            let (r, near, far) =
-                if round % 2 == 0 { (i, &up, &down) } else { (last - i, &down, &up) };
-            settle(
-                &rows[r],
-                [(near, rounds as i64), (far, round as i64)],
-                &mut x,
-                &mut heap,
-                &mut low,
-            );
-        }
-        let cost = (0..n).flat_map(|v| up.of(v as u32).iter().map(move |t| (v, t)));
-        let cost = cost.map(|(v, t)| t.1 * (x[v] - x[t.0 as usize] - t.2).abs()).sum();
-        if std::env::var("V").is_ok() {
-            eprintln!("round {round} {cost}");
-        }
-        if cost < best.0 {
-            best = (cost, x.clone());
-        }
-    }
-    best.1
+/// Moves whole rows to their best place given the others.
+struct Sweeper<'a> {
+    rows: &'a [Row],
+    /// Terms tying each variable to the rows above, below, and to its own row or a border.
+    up: Ends,
+    down: Ends,
+    level: Ends,
+    heap: BinaryHeap<(i64, i64)>,
+    out: Vec<i64>,
 }
 
-/// Neighbours of each vertex on one side: vertex, weight, wanted offset from it.
+impl<'a> Sweeper<'a> {
+    fn new(layers: &Layers, n: usize, arcs: &[Arc], rows: &'a [Row]) -> Self {
+        let rank = |v: u32| layers.verts.get(v as usize).map_or(-1, |v| i64::from(v.rank));
+        let side = |want: fn(i64, i64) -> bool| {
+            // Row neighbours are not terms: `Row` has their distances.
+            let terms = arcs.iter().filter(|a| {
+                let same = rank(a.u) == rank(a.v);
+                rank(a.u).max(rank(a.v)) >= 0 && !(same && a.under >= HARD)
+            });
+            let terms = terms.flat_map(|a| {
+                let behind = Term { to: a.u, off: a.len, over: a.over, under: a.under };
+                let ahead = Term { to: a.v, off: -a.len, over: a.under, under: a.over };
+                [(a.v, behind), (a.u, ahead)]
+            });
+            Ends::new(n, terms.filter(move |(v, t)| want(rank(*v), rank(t.to))))
+        };
+        Sweeper {
+            rows,
+            up: side(|v, to| to >= 0 && to < v),
+            down: side(|v, to| to > v && v >= 0),
+            level: side(|v, to| to == v || (to < 0 && v >= 0)),
+            heap: BinaryHeap::new(),
+            out: Vec::new(),
+        }
+    }
+
+    /// A good first guess: each row follows the one above, then the one below, several times
+    /// over, minding the other side more and more. Ignores borders.
+    fn guess(&mut self, x: &mut [i64]) {
+        for &(v, base) in self.rows.iter().flatten() {
+            x[v as usize] = base;
+        }
+        let mut best = (i64::MAX, Vec::new());
+        for round in 0..ROUNDS {
+            for i in 0..self.rows.len() {
+                let down = round % 2 == 0;
+                let r = if down { i } else { self.rows.len() - 1 - i };
+                let (near, far) = (ROUNDS, round);
+                self.settle(r, if down { [near, far, 0] } else { [far, near, 0] }, 1, x);
+                for (&(v, _), &to) in self.rows[r].iter().zip(&self.out) {
+                    x[v as usize] = to;
+                }
+            }
+            let cost = (0..x.len()).map(|v| cost(self.up.of(v as u32), x[v], x)).sum();
+            if cost < best.0 {
+                best = (cost, x.to_vec());
+            }
+        }
+        x.copy_from_slice(&best.1);
+    }
+
+    /// Centres vertices that can move at no cost, and saves what single rows still can.
+    fn balance(&mut self, x: &mut [i64]) {
+        let n = self.rows.len();
+        for r in (0..n).chain((0..n).rev()) {
+            // Halfway between the leftmost and the rightmost optimum is one, too.
+            self.settle(r, [1; 3], 1, x);
+            let left = std::mem::take(&mut self.out);
+            self.settle(r, [1; 3], -1, x);
+            let total = |x: &[i64]| -> i64 {
+                let terms = |v: u32| [&self.up, &self.down, &self.level].map(|side| side.of(v));
+                let row = self.rows[r].iter().map(|r| r.0);
+                row.flat_map(|v| terms(v).map(|t| cost(t, x[v as usize], x))).sum()
+            };
+            let before = total(x);
+            // The old places go to `out` in case terms within the row make this worse.
+            for ((&(v, _), left), right) in self.rows[r].iter().zip(&left).zip(&mut self.out) {
+                let to = (left + *right).div_euclid(2);
+                *right = std::mem::replace(&mut x[v as usize], to);
+            }
+            if total(x) > before {
+                for (&(v, _), &old) in self.rows[r].iter().zip(&self.out) {
+                    x[v as usize] = old;
+                }
+            }
+        }
+    }
+
+    /// Finds the best places for row `r` given all other variables, keeping order and distances.
+    /// `scale` weighs terms up, down and level. Of equal optima takes the leftmost, or the
+    /// rightmost if `s` is -1.
+    ///
+    /// Isotonic L1 regression, walking the row along `s`: `heap` holds the breakpoints left of
+    /// the optimum of the least cost so far as a function of the last place.
+    fn settle(&mut self, r: usize, scale: [usize; 3], s: i64, x: &[i64]) {
+        let row = &self.rows[r];
+        let sides = [(&self.up, scale[0]), (&self.down, scale[1]), (&self.level, scale[2])];
+        self.heap.clear();
+        self.out.clear();
+        let nth = |i: usize| if s > 0 { row[i] } else { row[row.len() - 1 - i] };
+        for (v, base) in (0..row.len()).map(nth) {
+            let mut pull = 0;
+            for (side, scale) in sides.iter().filter(|s| s.1 > 0) {
+                for t in side.of(v) {
+                    let place = s * (x[t.to as usize] + t.off - base);
+                    self.heap.push((place, (t.over + t.under) * *scale as i64));
+                    pull += if s > 0 { t.over } else { t.under } * *scale as i64;
+                }
+            }
+            while pull > 0 {
+                let Some(mut top) = self.heap.peek_mut() else { break };
+                if top.1 > pull {
+                    top.1 -= pull;
+                    break;
+                }
+                pull -= top.1;
+                PeekMut::pop(top);
+            }
+            self.out.push(self.heap.peek().map_or(i64::MIN, |t| t.0));
+        }
+        let mut at = i64::MAX;
+        for (i, to) in self.out.iter_mut().enumerate().rev() {
+            let (v, base) = nth(i);
+            // Nothing holds the first few: they stay next to the one that follows.
+            at = if *to > i64::MIN { at.min(*to) } else { at };
+            *to = if at < i64::MAX { s * at + base } else { x[v as usize] };
+        }
+        if s < 0 {
+            self.out.reverse();
+        }
+    }
+}
+
+/// Penalty of a variable on its distance from another: wants to be at `x[to] + off`.
+#[derive(Clone, Copy, Default)]
+struct Term {
+    to: u32,
+    off: i64,
+    over: i64,
+    under: i64,
+}
+
+fn cost(terms: &[Term], at: i64, x: &[i64]) -> i64 {
+    let one = |t: &Term| match at - x[t.to as usize] - t.off {
+        d if d > 0 => d.saturating_mul(t.over),
+        d => (-d).saturating_mul(t.under),
+    };
+    terms.iter().map(one).fold(0, i64::saturating_add)
+}
+
+/// The terms of each variable, as offsets into one array.
 struct Ends {
     first: Vec<u32>,
-    list: Vec<(u32, i64, i64)>,
+    list: Vec<Term>,
 }
 
 impl Ends {
-    fn new(n: usize, links: impl Iterator<Item = (u32, u32, i64, f64)> + Clone) -> Self {
+    fn new(n: usize, terms: impl Iterator<Item = (u32, Term)> + Clone) -> Self {
         let mut first = vec![0u32; n + 2];
-        for l in links.clone() {
-            first[l.0 as usize + 2] += 1;
+        for (v, _) in terms.clone() {
+            first[v as usize + 2] += 1;
         }
         for i in 2..n + 2 {
             first[i] += first[i - 1];
         }
-        let mut list = vec![(0, 0, 0); first[n + 1] as usize];
-        for (v, u, w, d) in links {
+        let mut list = vec![Term::default(); first[n + 1] as usize];
+        for (v, t) in terms {
             let at = &mut first[v as usize + 1];
-            list[*at as usize] = (u, w, d.round() as i64);
+            list[*at as usize] = t;
             *at += 1;
         }
         Ends { first, list }
     }
 
-    fn of(&self, v: u32) -> &[(u32, i64, i64)] {
+    fn of(&self, v: u32) -> &[Term] {
         &self.list[self.first[v as usize] as usize..self.first[v as usize + 1] as usize]
     }
 }
 
-/// Moves one row to the places that minimise its links to `near`, keeping order and gaps.
-///
-/// Isotonic L1 regression: `heap` holds the breakpoints left of the optimum of the best total cost
-/// of the row so far as a function of its last position.
-fn settle(
-    row: &[(u32, i64)],
-    sides: [(&Ends, i64); 2],
-    x: &mut [i64],
-    heap: &mut BinaryHeap<(i64, i64)>,
-    low: &mut Vec<i64>,
-) {
-    heap.clear();
-    low.clear();
-    let mut shift = 0;
-    for &(v, gap) in row {
-        shift += gap;
-        let mut pull = 0;
-        for (side, scale) in sides {
-            for &(u, w, d) in side.of(v) {
-                heap.push((x[u as usize] + d - shift, 2 * w * scale));
-                pull += w * scale;
-            }
-        }
-        while pull > 0 {
-            let mut top = heap.peek_mut().unwrap();
-            if top.1 > pull {
-                top.1 -= pull;
-                break;
-            }
-            pull -= top.1;
-            PeekMut::pop(top);
-        }
-        low.push(heap.peek().map_or(i64::MIN, |t| t.0));
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::{
+        layers::build,
+        order::order,
+        types::{ClusterIn, EdgeIn, Port},
+    };
+
+    /// A random graph with clusters, labels, ports, flat edges, loops and parallel edges, laid out.
+    pub fn random(seed: u64) -> (Input, Layers, Coords) {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % n
+        };
+        let n = 2 + below(40);
+        let clusters = below(4);
+        let port = |below: &mut dyn FnMut(usize) -> usize| match below(12) {
+            0 => Port { at: (0.0, 5.0), side: Some((0.0, 1.0)) },
+            1 => Port { at: (0.0, -5.0), side: Some((0.0, -1.0)) },
+            2 => Port { at: (5.0, 0.0), side: Some((1.0, 0.0)) },
+            3 => Port { at: (-5.0, 0.0), side: Some((-1.0, 0.0)) },
+            _ => Port::default(),
+        };
+        let edges = (0..below(3 * n)).map(|_| EdgeIn {
+            tail: below(n),
+            head: below(n),
+            weight: 1,
+            minlen: 1,
+            constraint: true,
+            tail_port: port(&mut below),
+            head_port: port(&mut below),
+            label: (below(6) == 0).then_some((30.0, 12.0)),
+        });
+        let edges = edges.collect();
+        let input = Input {
+            nodes: (0..n).map(|_| (10.0 + below(80) as f64, 10.0 + below(60) as f64)).collect(),
+            cluster_of: (0..n).map(|_| below(clusters + 1).checked_sub(1)).collect(),
+            edges,
+            clusters: (0..clusters)
+                .map(|c| ClusterIn {
+                    parent: (c == 2).then_some(0),
+                    pad: [8.0, 20.0, 8.0, 8.0],
+                    min_width: 40.0,
+                })
+                .collect(),
+            nodesep: 18.0,
+            ranksep: 36.0,
+            ..Default::default()
+        };
+        let ranks = 1 + below(8);
+        let rank: Vec<i64> = (0..n).map(|_| below(ranks) as i64).collect();
+        let low = rank.iter().min().copied().unwrap();
+        let mut layers = build(&input, &rank.iter().map(|r| r - low).collect::<Vec<_>>());
+        order(&input, &mut layers);
+        let at = place(&input, &layers);
+        (input, layers, at)
     }
-    if heap.is_empty() {
-        return;
-    }
-    let mut at = i64::MAX;
-    for (&(v, gap), &l) in row.iter().zip(&*low).rev() {
-        if l > i64::MIN {
-            at = at.min(l);
+
+    #[test]
+    fn rows_keep_apart_and_clusters_hold_their_own() {
+        for seed in 1..300 {
+            let (input, layers, at) = random(seed);
+            for row in &layers.ranks {
+                for (&a, &b) in row.iter().zip(&row[1..]) {
+                    let (u, v) = (&layers.verts[a as usize], &layers.verts[b as usize]);
+                    let (x, y) = (at.verts[a as usize].0, at.verts[b as usize].0);
+                    assert!(x + u.right + input.nodesep / 2.0 <= y - v.left, "seed {seed}");
+                }
+            }
+            for (c, &((x0, y0), (x1, y1))) in at.clusters.iter().enumerate() {
+                for (v, &(x, y)) in layers.verts.iter().zip(&at.verts) {
+                    let mut home = v.cluster;
+                    while home.is_some_and(|h| h > c as u32) {
+                        home = at.parents[home.unwrap() as usize];
+                    }
+                    if home == Some(c as u32) {
+                        assert!(x0 <= x - v.left && x + v.right <= x1, "seed {seed}");
+                        assert!(y0 < y && y < y1, "seed {seed}");
+                    } else if y0 < y && y < y1 {
+                        assert!(x + v.right <= x0 || x1 <= x - v.left, "seed {seed}");
+                    }
+                }
+            }
+            assert!(at.size.0.is_finite() && at.size.1.is_finite());
         }
-        x[v as usize] = at + shift;
-        shift -= gap;
     }
 }

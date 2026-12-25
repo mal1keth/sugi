@@ -133,10 +133,11 @@ struct Router<'a> {
     out: Vec<Pt>,
 }
 
-/// The string must cross height `y` between `left` and `right`.
+/// The string must stay between `left` and `right` from `top` to `bottom`.
 #[derive(Clone, Copy)]
 struct Gate {
-    y: f64,
+    top: f64,
+    bottom: f64,
     left: f64,
     right: f64,
 }
@@ -173,25 +174,21 @@ impl Router<'_> {
 
         self.gates.clear();
         // Parallel edges share the gates, side by side.
-        let mut gate = |y: f64, v: u32| {
+        let mut gate = |v: u32, top: f64, bottom: f64| {
             let (mut left, mut right) = self.free[v as usize];
-            if (left.is_finite() || right.is_finite()) && y > start.1 + 0.5 && y < end.1 - 0.5 {
+            if left.is_finite() || right.is_finite() {
                 let step = fan(self.input, n).min((right - left) / 2.0 / n as f64);
                 left += step * i as f64;
                 right -= step * (n - 1 - i) as f64;
-                self.gates.push(Gate { y, left, right });
+                self.gates.push(Gate { top, bottom, left, right });
             }
         };
         let band = |v: u32| self.at.bands[self.layers.verts[v as usize].rank as usize];
-        gate(band(top).1, top);
+        gate(top, start.1, band(top).1);
         for &v in &path[1..path.len() - 1] {
-            let (y0, y1) = band(v);
-            gate(y0, v);
-            if y1 > y0 + 1.0 {
-                gate(y1, v);
-            }
+            gate(v, band(v).0, band(v).1);
         }
-        gate(band(bottom).0, bottom);
+        gate(bottom, band(bottom).0, end.1);
 
         if self.out.is_empty() {
             self.out.push(start);
@@ -336,14 +333,15 @@ impl Router<'_> {
         let share = 0.2 + 0.6 * (e as f64 * 0.618_034).fract();
         for i in 0..=self.gates.len() {
             let gate = self.gates.get(i).copied();
-            let gate = gate.unwrap_or(Gate { y: end.1, left: end.0, right: end.0 });
+            let gate =
+                gate.unwrap_or(Gate { top: end.1, bottom: end.1, left: end.0, right: end.0 });
             let x = at.0.min(gate.right).max(gate.left);
             if x != at.0 {
-                let y = at.1 + (gate.y - at.1) * share;
+                let y = at.1 + (gate.top - at.1) * share;
                 self.line((at.0, y));
                 self.line((x, y));
             }
-            at = (x, gate.y);
+            at = (x, gate.bottom);
         }
         self.line(end);
     }
@@ -358,7 +356,7 @@ impl Router<'_> {
             let bow = 4.0 * offset / (knots[1].1 - knots[0].1);
             for bow in [bow, bow / 2.0, bow / 4.0, bow / 8.0] {
                 let ends = [(knots[0], first + bow), (knots[1], last - bow)];
-                if self.clear(ends[0], ends[1], &mut 0) {
+                if self.clear(ends[0], ends[1], 0) {
                     return self.cubic(ends[0], ends[1]);
                 }
             }
@@ -378,7 +376,7 @@ impl Router<'_> {
             // Skip as many knots as one cubic can; doubling the reach keeps this linear.
             let mut j = i;
             let mut step = 1;
-            while j + 1 < n && self.clear(ends[i], ends[(i + step).min(n - 1)], &mut gate.clone()) {
+            while j + 1 < n && self.clear(ends[i], ends[(i + step).min(n - 1)], gate) {
                 j = (i + step).min(n - 1);
                 step *= 2;
             }
@@ -388,7 +386,7 @@ impl Router<'_> {
                 j = i + 1;
                 self.tight(ends[i], ends[j], gate);
             }
-            while self.gates.get(gate).is_some_and(|g| g.y <= ends[j].0.1) {
+            while self.gates.get(gate).is_some_and(|g| g.bottom <= ends[j].0.1) {
                 gate += 1;
             }
             i = j;
@@ -400,8 +398,8 @@ impl Router<'_> {
         let s = slope(a.0, b.0);
         let part = |t: f64| ((a.0.0 + (b.0.0 - a.0.0) * t, a.0.1 + (b.0.1 - a.0.1) * t), s);
         let sizes = || [0.5, 0.25, 0.125, 0.0625].into_iter();
-        let head = sizes().find(|&t| self.clear(a, part(t), &mut gate.clone()));
-        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, &mut gate.clone()));
+        let head = sizes().find(|&t| self.clear(a, part(t), gate));
+        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, gate));
         if let Some(t) = head {
             self.cubic(a, part(t));
         }
@@ -413,19 +411,25 @@ impl Router<'_> {
         }
     }
 
-    /// Whether the cubic x(y) with these end points and slopes passes the gates between them.
-    /// `gate` is moved up to the first gate past `a`.
-    fn clear(&self, (a, da): (Pt, f64), (b, db): (Pt, f64), gate: &mut usize) -> bool {
+    /// Whether the cubic x(y) with these end points and slopes stays inside the gates from
+    /// number `gate` on.
+    fn clear(&self, (a, da): (Pt, f64), (b, db): (Pt, f64), gate: usize) -> bool {
         let h = b.1 - a.1;
-        let (p1, p2) = (a.0 + da * h / 3.0, b.0 - db * h / 3.0);
-        while self.gates.get(*gate).is_some_and(|g| g.y <= a.1) {
-            *gate += 1;
-        }
-        self.gates[*gate..].iter().take_while(|g| g.y < b.1).all(|g| {
-            let t = (g.y - a.1) / h;
-            let u = 1.0 - t;
-            let x = u * u * u * a.0 + 3.0 * u * t * (u * p1 + t * p2) + t * t * t * b.0;
-            x > g.left - CLEAR / 2.0 && x < g.right + CLEAR / 2.0
+        // Coefficients of x(t), with t from 0 to 1.
+        let (c1, w) = (da * h, b.0 - a.0);
+        let (c2, c3) = (3.0 * w - 2.0 * c1 - db * h, c1 + db * h - 2.0 * w);
+        let x = |t: f64| a.0 + t * (c1 + t * (c2 + t * c3));
+        // Where x turns back. A straight line gives infinities or NaN, which match no gate.
+        let root = (c2 * c2 - 3.0 * c1 * c3).sqrt();
+        let turns = [(-c2 - root) / (3.0 * c3), (-c2 + root) / (3.0 * c3), -c1 / (2.0 * c2)];
+        self.gates[gate..].iter().take_while(|g| g.top < b.1).all(|g| {
+            let from = ((g.top - a.1) / h).max(0.0);
+            let to = ((g.bottom - a.1) / h).min(1.0);
+            let inside = |t: f64| {
+                let x = x(t);
+                x > g.left - CLEAR / 2.0 && x < g.right + CLEAR / 2.0
+            };
+            inside(from) && inside(to) && turns.iter().all(|&t| !(t > from && t < to) || inside(t))
         })
     }
 
@@ -452,13 +456,20 @@ fn taut(start: Pt, end: Pt, gates: &[Gate]) -> Vec<Pt> {
     let mut knots = vec![start];
     // From the last knot, the tightest strings along the left and the right ends of the gates.
     let mut sides = [VecDeque::new(), VecDeque::new()];
-    let goal = Gate { y: end.1, left: end.0, right: f64::INFINITY };
-    for gate in gates.iter().chain([&goal]) {
+    let goal = Gate { top: end.1, bottom: end.1, left: end.0, right: f64::INFINITY };
+    let portals = gates.iter().flat_map(|g| [(g.top, g), (g.bottom, g)]);
+    let portals = portals.filter(|p| p.0 < end.1 - 0.5);
+    let mut above = start.1;
+    for (y, gate) in portals.chain([(end.1, &goal)]) {
+        if y < above + 0.5 {
+            continue;
+        }
+        above = y;
         for (k, x, s) in [(0, gate.left, 1.0), (1, gate.right, -1.0)] {
             if x.is_infinite() {
                 continue;
             }
-            let p = (x, gate.y);
+            let p = (x, y);
             while let Some(&b) = sides[k].back() {
                 let n = sides[k].len();
                 let a = if n > 1 { sides[k][n - 2] } else { knots[knots.len() - 1] };
@@ -485,4 +496,74 @@ fn taut(start: Pt, end: Pt, gates: &[Gate]) -> Vec<Pt> {
     }
     knots.extend(&sides[0]);
     knots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::position::tests::random;
+
+    fn sample(c: &[Pt], t: f64) -> Pt {
+        let u = 1.0 - t;
+        let mix =
+            |p: [f64; 4]| u * u * u * p[0] + 3.0 * u * t * (u * p[1] + t * p[2]) + t * t * t * p[3];
+        (mix([c[0].0, c[1].0, c[2].0, c[3].0]), mix([c[0].1, c[1].1, c[2].1, c[3].1]))
+    }
+
+    #[test]
+    fn curves_join_ports_and_avoid_nodes() {
+        let styles = [Splines::Curved, Splines::Polyline, Splines::Ortho, Splines::Line];
+        for seed in 1..300 {
+            let (mut input, layers, at) = random(seed);
+            input.splines = styles[seed as usize % 4];
+            let (curves, _) = route(&input, &layers, &at);
+            for (e, (edge, curve)) in input.edges.iter().zip(&curves).enumerate() {
+                assert_eq!(curve.len() % 3, 1, "seed {seed} edge {e}");
+                for (v, port, p) in [
+                    (edge.tail, &edge.tail_port, curve[0]),
+                    (edge.head, &edge.head_port, curve[curve.len() - 1]),
+                ] {
+                    let c = at.verts[v];
+                    assert_eq!((c.0 + port.at.0, c.1 + port.at.1), p, "seed {seed} edge {e}");
+                }
+                if input.splines == Splines::Line {
+                    continue;
+                }
+                for piece in curve.windows(4).step_by(3) {
+                    for p in (0..=32).map(|i| sample(piece, f64::from(i) / 32.0)) {
+                        assert!(p.0.is_finite() && p.1.is_finite());
+                        for (n, &(w, h)) in input.nodes.iter().enumerate() {
+                            let c = at.verts[n];
+                            let inside = (p.0 - c.0).abs() < w / 2.0 && (p.1 - c.1).abs() < h / 2.0;
+                            let own = n == edge.tail || n == edge.head;
+                            assert!(
+                                own || !inside,
+                                "seed {seed} edge {e} hits {n} {edge:?} {curve:?} at {:?} node {c:?} {w} {h}",
+                                layers.paths[e]
+                                    .iter()
+                                    .map(|&v| (
+                                        layers.verts[v as usize].kind,
+                                        at.verts[v as usize],
+                                        at.bands[layers.verts[v as usize].rank as usize]
+                                    ))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn string_is_taut() {
+        let gate = |y: f64, left: f64, right: f64| Gate { top: y, bottom: y, left, right };
+        // Straight if it can be; otherwise it turns only where a gate forces it.
+        let gates = [gate(1.0, -9.0, 9.0), gate(2.0, 5.0, 6.0), gate(3.0, -9.0, 9.0)];
+        assert_eq!(taut((0.0, 0.0), (0.0, 4.0), &gates[..1]), [(0.0, 0.0), (0.0, 4.0)]);
+        assert_eq!(taut((0.0, 0.0), (0.0, 4.0), &gates), [(0.0, 0.0), (5.0, 2.0), (0.0, 4.0)]);
+        let zigzag = [gate(1.0, 5.0, 9.0), gate(2.0, -9.0, -5.0), gate(3.0, -5.0, -5.0)];
+        let knots = [(0.0, 0.0), (5.0, 1.0), (-5.0, 2.0), (-5.0, 3.0), (0.0, 4.0)];
+        assert_eq!(taut((0.0, 0.0), (0.0, 4.0), &zigzag), knots);
+    }
 }
