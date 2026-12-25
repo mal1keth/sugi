@@ -381,11 +381,13 @@ impl Search {
         let (explore, limit) = (self.work + budget / 4, self.work + budget);
         let sweeps = (budget / (7 * size)).min(100) as usize;
         let mut best = (u64::MAX, vec![]);
-        for start in 0..12 {
+        for start in 0..12u64 {
             if start > 0 && (budget < 60 * size || start > 2 && self.work > explore) {
                 break;
             }
-            self.visit(c, (verts.start + start * 0x9e37_79b9 % verts.len()) as u32);
+            // In 64 bits, or 32-bit targets would draw something else.
+            let skip = start * 0x9e37_79b9 % verts.len() as u64;
+            self.visit(c, verts.start as u32 + skip as u32);
             let mut here = self.save(c);
             for i in 0..sweeps.min(10) {
                 if here.0 == 0 {
