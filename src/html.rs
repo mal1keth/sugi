@@ -2,13 +2,13 @@
 use crate::{
     shape::Rect,
     svg,
-    text::{Align, Font, Text},
+    text::{Font, Text},
     types::Pt,
 };
 
 pub enum Html<'g> {
-    /// Lines of single-font runs.
-    Text(Vec<(Vec<Text<'g>>, Align)>),
+    /// Lines of single-font runs, each with its place: -1 left, 0 centre, 1 right.
+    Text(Vec<(Vec<Text<'g>>, f64)>),
     Table(Table<'g>),
 }
 
@@ -19,6 +19,7 @@ pub struct Table<'g> {
     rows: Vec<f64>,
     border: f64,
     spacing: f64,
+    min: Pt,
     look: Look<'g>,
 }
 
@@ -41,9 +42,8 @@ struct Cell<'g> {
     inset: f64,
     border: f64,
     min: Pt,
-    align: Align,
-    /// -1 top, 0 middle, 1 bottom.
-    valign: f64,
+    /// Where the content goes across and down, from -1 to 1.
+    align: Pt,
     look: Look<'g>,
     content: Html<'g>,
 }
@@ -61,11 +61,15 @@ impl<'g> Tag<'g> {
     fn num(&self, key: &str) -> Option<f64> {
         self.get(key)?.trim().parse().ok().filter(|x| (0.0..1e5).contains(x))
     }
-    fn align(&self) -> Align {
-        match self.get("align").map(str::to_ascii_lowercase).as_deref() {
-            Some("left") => Align::Left,
-            Some("right") => Align::Right,
-            _ => Align::Center,
+    /// The size asked for.
+    fn min(&self) -> Pt {
+        (self.num("width").unwrap_or(0.0), self.num("height").unwrap_or(0.0))
+    }
+    fn align(&self, key: &str) -> f64 {
+        match self.get(key).map(str::to_ascii_lowercase).as_deref() {
+            Some("left" | "top") => -1.0,
+            Some("right" | "bottom") => 1.0,
+            _ => 0.0,
         }
     }
     fn look(&self, color: &'g str) -> Look<'g> {
@@ -154,7 +158,7 @@ fn content<'g>(s: &mut &'g str, base: Font<'g>, depth: u32) -> Html<'g> {
                 if runs.is_empty() {
                     runs.push(Text::new("", font, &|_| None));
                 }
-                done.push((std::mem::take(&mut runs), t.align()));
+                done.push((std::mem::take(&mut runs), t.align("align")));
             }
             ("b" | "i" | "u" | "font", true) => {
                 if fonts.len() > 1 {
@@ -177,7 +181,7 @@ fn content<'g>(s: &mut &'g str, base: Font<'g>, depth: u32) -> Html<'g> {
         return Html::Table(t);
     }
     if !runs.is_empty() || done.is_empty() {
-        done.push((runs, Align::Center));
+        done.push((runs, 0.0));
     }
     Html::Text(done)
 }
@@ -213,13 +217,8 @@ fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<
                     colspan,
                     inset: border + c.num("cellpadding").or(t.num("cellpadding")).unwrap_or(2.0),
                     border,
-                    min: (c.num("width").unwrap_or(0.0), c.num("height").unwrap_or(0.0)),
-                    align: c.align(),
-                    valign: match c.get("valign").map(str::to_ascii_lowercase).as_deref() {
-                        Some("top") => -1.0,
-                        Some("bottom") => 1.0,
-                        _ => 0.0,
-                    },
+                    min: c.min(),
+                    align: (c.align("align"), c.align("valign")),
                     look: c.look(look.color),
                     content: content(s, font, depth),
                 });
@@ -234,15 +233,7 @@ fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<
     };
     let cols = tracks(cells.iter().map(|c| (c.col, c.colspan, size(c).0)), spacing);
     let rows = tracks(cells.iter().map(|c| (c.row, c.rowspan, size(c).1)), spacing);
-    let mut out = Table { cells, cols, rows, border, spacing, look };
-    let (w, h) = out.size();
-    let more =
-        |min: Option<f64>, size: f64, n: usize| (min.unwrap_or(0.0) - size).max(0.0) / n as f64;
-    let (dx, dy) =
-        (more(t.num("width"), w, out.cols.len()), more(t.num("height"), h, out.rows.len()));
-    out.cols.iter_mut().for_each(|x| *x += dx);
-    out.rows.iter_mut().for_each(|y| *y += dy);
-    out
+    Table { cells, cols, rows, border, spacing, min: t.min(), look }
 }
 
 /// Sizes of columns or rows that hold cells of (start, span, size).
@@ -278,20 +269,16 @@ impl<'g> Html<'g> {
     pub fn place(&mut self, rect: Rect) {
         let Html::Table(t) = self else { return };
         t.look.rect = rect;
-        let (w, h) = t.size();
-        let dx = (rect[2] - rect[0] - w) / t.cols.len().max(1) as f64;
-        let dy = (rect[3] - rect[1] - h) / t.rows.len().max(1) as f64;
-        // Start of each track.
-        let starts = |from: f64, sizes: &[f64], more: f64| {
-            let mut at = from + t.border + t.spacing;
-            let step = |s: &f64| (at, at += s + more + t.spacing).0;
-            sizes.iter().map(step).chain([0.0]).collect::<Vec<_>>()
+        // Where each track starts, and one more after the last.
+        let starts = |from: f64, to: f64, sizes: &[f64]| {
+            let spare = (to - from - t.along(sizes)) / sizes.len().max(1) as f64;
+            let mut out = vec![from + t.border + t.spacing];
+            for (i, size) in sizes.iter().enumerate() {
+                out.push(out[i] + size + spare + t.spacing);
+            }
+            out
         };
-        let (mut xs, mut ys) = (starts(rect[0], &t.cols, dx), starts(rect[1], &t.rows, dy));
-        // The end of the last track, as if another followed.
-        let end = |v: &mut Vec<f64>, x: f64| *v.last_mut().unwrap() = x - t.border;
-        end(&mut xs, rect[2]);
-        end(&mut ys, rect[3]);
+        let (xs, ys) = (starts(rect[0], rect[2], &t.cols), starts(rect[1], rect[3], &t.rows));
         for c in &mut t.cells {
             let (r, b) = (xs[c.col + c.colspan] - t.spacing, ys[c.row + c.rowspan] - t.spacing);
             let (l, t, i) = (xs[c.col], ys[c.row], c.inset);
@@ -318,11 +305,7 @@ impl<'g> Html<'g> {
                 let mut y = at.1 - h / 2.0;
                 for (runs, align) in lines {
                     let (lw, lh) = line_size(runs);
-                    let mut x = match align {
-                        Align::Left => at.0 - w / 2.0,
-                        Align::Center => at.0 - lw / 2.0,
-                        Align::Right => at.0 + w / 2.0 - lw,
-                    };
+                    let mut x = at.0 - lw / 2.0 + (w - lw) / 2.0 * align;
                     for run in runs {
                         svg::text(out, run, (x + run.size.0 / 2.0, y + lh / 2.0), 0.0);
                         x += run.size.0;
@@ -338,13 +321,8 @@ impl<'g> Html<'g> {
                     let [l, t, r, b] = c.look.rect;
                     let dx = ((r - l - w) / 2.0 - c.inset).max(0.0);
                     let dy = ((b - t - h) / 2.0 - c.inset).max(0.0);
-                    let x = match c.align {
-                        Align::Left => -dx,
-                        Align::Center => 0.0,
-                        Align::Right => dx,
-                    };
-                    let (mut x, mut y) =
-                        ((l + r) / 2.0 + x + at.0, (t + b) / 2.0 + dy * c.valign + at.1);
+                    let (mut x, mut y) = (at.0 + (l + r) / 2.0, at.1 + (t + b) / 2.0);
+                    (x, y) = (x + dx * c.align.0, y + dy * c.align.1);
                     if let Html::Table(_) = c.content {
                         (x, y) = at;
                     }
@@ -360,11 +338,13 @@ fn line_size(runs: &[Text]) -> Pt {
 }
 
 impl Table<'_> {
+    /// Room taken by columns or rows with their spacing and the border.
+    fn along(&self, sizes: &[f64]) -> f64 {
+        sizes.iter().sum::<f64>() + self.spacing * (sizes.len() + 1) as f64 + 2.0 * self.border
+    }
+
     fn size(&self) -> Pt {
-        let along = |v: &[f64]| {
-            v.iter().sum::<f64>() + self.spacing * (v.len() + 1) as f64 + 2.0 * self.border
-        };
-        (along(&self.cols), along(&self.rows))
+        (self.along(&self.cols).max(self.min.0), self.along(&self.rows).max(self.min.1))
     }
 }
 

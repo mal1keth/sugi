@@ -279,12 +279,8 @@ impl Arrow {
         }
     }
 
-    pub fn len(&self) -> f64 {
+    pub fn length(&self) -> f64 {
         self.0.iter().map(|p| Self::part(p.0).0).sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0.0
     }
 
     /// Shapes for an arrow ending at `tip`, with the edge arriving from `base`.
@@ -471,7 +467,7 @@ mod tests {
     #[test]
     fn arrows() {
         let a = Arrow::new("odotnormal");
-        assert_eq!(a.len(), 18.0);
+        assert_eq!(a.length(), 18.0);
         assert_eq!(a.marks((0.0, 0.0), (0.0, -9.0), 1.0)[0], Mark::Dot((0.0, -4.0), 4.0, false));
         for odd in ["", "o", "lll", "zz", "normalé", "none"] {
             assert!(Arrow::new(odd).marks((0.0, 0.0), (0.0, 0.0), 1.0).len() < 2);

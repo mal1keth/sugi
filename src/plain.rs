@@ -7,14 +7,12 @@ use crate::{
 };
 use std::fmt::Write;
 
-/// Appends `x` with five significant digits.
+/// Appends `x` with five significant digits, and at least three decimals in large drawings.
 fn num(out: &mut String, x: f64) {
-    let digits = (4.0 - x.abs().max(1e-9).log10().floor()).clamp(0.0, 9.0);
+    let digits = (4.0 - x.abs().max(1e-9).log10().floor()).clamp(3.0, 9.0);
     let start = out.len();
     let _ = write!(out, "{x:.*}", digits as usize);
-    if digits > 0.0 {
-        out.truncate(start + out[start..].trim_end_matches('0').trim_end_matches('.').len());
-    }
+    out.truncate(start + out[start..].trim_end_matches('0').trim_end_matches('.').len());
     if &out[start..] == "-0" {
         out.replace_range(start.., "0");
     }

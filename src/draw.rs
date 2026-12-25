@@ -59,7 +59,7 @@ pub fn edge(s: &Scene, l: &Layout, i: usize, a: &Attrs) -> Option<Drawn> {
             _ => Arrow::new("none"),
         };
         let scale = a.num(K::arrowsize).unwrap_or(1.0).clamp(0.0, 1e3);
-        let len = arrow.len() * scale;
+        let len = arrow.length() * scale;
         if len > 0.0 {
             clip(&mut points, side == 0, |p| (p.0 - tip.0).hypot(p.1 - tip.1) < len);
             if end(&points).0 != tip {
