@@ -5,6 +5,7 @@ use crate::{
     shape::{Arrow, Mark, clip},
     types::{Layout, Pt},
 };
+use std::fmt::{self, Display, Formatter};
 
 pub struct Drawn {
     /// Cubic Bezier control points, without the arrowheads.
@@ -66,26 +67,31 @@ pub fn edge(s: &Scene, l: &Layout, i: usize, a: &Attrs) -> Option<Drawn> {
     Some(Drawn { points, marks, ends })
 }
 
-/// Appends `x` with at most `places` decimals. By hand, as `write!` would take most of the time.
-pub fn number(out: &mut String, x: f64, mut places: i32) {
-    let n = (x * 10f64.powi(places)).round() as i64;
-    let mut a = n.unsigned_abs();
-    while places > 0 && a.is_multiple_of(10) {
-        a /= 10;
-        places -= 1;
-    }
-    let mut digits = [0; 32];
-    let mut at = digits.len();
-    while a > 0 || places >= 0 {
-        at -= 1;
-        digits[at] = b'0' + (a % 10) as u8;
-        a /= 10;
-        places -= 1;
-        if places == 0 {
-            at -= 1;
-            digits[at] = b'.';
+/// Shows a number with at most so many decimals. By hand, as `{:.2}` would take most of the time.
+pub struct Num(pub f64, pub i32);
+
+impl Display for Num {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut places = self.1;
+        let n = (self.0 * 10f64.powi(places)).round() as i64;
+        let mut a = n.unsigned_abs();
+        while places > 0 && a.is_multiple_of(10) {
+            a /= 10;
+            places -= 1;
         }
+        let mut text = [b'-'; 32];
+        let mut at = text.len();
+        while a > 0 || places >= 0 {
+            at -= 1;
+            text[at] = b'0' + (a % 10) as u8;
+            a /= 10;
+            places -= 1;
+            if places == 0 {
+                at -= 1;
+                text[at] = b'.';
+            }
+        }
+        at -= (n < 0) as usize;
+        f.write_str(std::str::from_utf8(&text[at..]).unwrap_or("0"))
     }
-    out.push_str(if n < 0 { "-" } else { "" });
-    out.push_str(std::str::from_utf8(&digits[at..]).unwrap_or("0"));
 }

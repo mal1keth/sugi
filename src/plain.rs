@@ -1,104 +1,80 @@
 //! The `plain` and `dot` output formats. Both count y upwards.
 use crate::{
-    draw::{edge, number},
+    draw::{Num, edge},
     parse::{Attrs, Graph, K, Val, bare},
     scene::Scene,
     types::{Layout, Pt},
 };
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write};
 
-/// Appends `x` with five significant digits, and at least three decimals in large drawings.
-fn num(out: &mut String, x: f64) {
+/// Five significant digits, and at least three decimals in large drawings.
+fn n(x: f64) -> Num {
     let places = 4.0 - x.abs().max(1e-9).log10().floor();
-    number(out, x, places.clamp(3.0, 9.0) as i32);
+    Num(x, places.clamp(3.0, 9.0) as i32)
 }
 
-/// Appends a DOT id, quoted if need be.
-fn id(out: &mut String, s: &str) {
-    if bare(s) {
-        out.push_str(s);
-    } else {
-        let _ = write!(out, "\"{}\"", s.replace('"', "\\\""));
-    }
+/// A DOT id, quoted if need be.
+fn id(s: &str) -> Cow<'_, str> {
+    if bare(s) { s.into() } else { format!("\"{}\"", s.replace('"', "\\\"")).into() }
 }
 
-fn value(out: &mut String, v: &Val) {
-    if v.html {
-        let _ = write!(out, "<{}>", v.text);
-    } else {
-        id(out, &v.text);
-    }
+fn value<'a>(v: &'a Val) -> Cow<'a, str> {
+    if v.html { format!("<{}>", v.text).into() } else { id(&v.text) }
 }
 
 /// Inches, in the documented field order.
 pub fn plain(s: &Scene, l: &Layout, out: &mut String) {
-    let word = |out: &mut String, a: &Attrs, k: K, default: &str| {
-        out.push(' ');
-        id(out, a.get(k).unwrap_or(default));
-    };
-    let numbers = |out: &mut String, numbers: &[f64]| {
-        for x in numbers {
-            out.push(' ');
-            num(out, x / 72.0);
-        }
-    };
-    let point = |out: &mut String, p: Pt| numbers(out, &[p.0, l.size.1 - p.1]);
-    out.push_str("graph 1");
-    numbers(out, &[l.size.0, l.size.1]);
-    for (i, n) in s.g.nodes.iter().enumerate() {
-        let a = s.g.attrs(n.attrs);
-        out.push_str("\nnode ");
-        id(out, &n.name);
-        point(out, l.nodes[i]);
-        numbers(out, &[s.nodes[i].size.0, s.nodes[i].size.1]);
-        out.push(' ');
-        match a.val(K::label) {
-            Some(v) if v.text != "\\N" => value(out, v),
-            _ => id(out, &n.name),
-        }
-        word(out, &a, K::style, "solid");
-        word(out, &a, K::shape, "ellipse");
-        word(out, &a, K::color, "black");
-        word(out, &a, K::fillcolor, "lightgrey");
+    let pair = |(x, y): Pt| format!("{} {}", n(x / 72.0), n(y / 72.0));
+    let point = |p: Pt| pair((p.0, l.size.1 - p.1));
+    let word = |a: &Attrs, k, default| id(a.get(k).unwrap_or(default)).into_owned();
+    let _ = writeln!(out, "graph 1 {}", pair(l.size));
+    for (i, node) in s.g.nodes.iter().enumerate() {
+        let a = s.g.attrs(node.attrs);
+        let label = a.val(K::label).filter(|v| v.text != "\\N");
+        let _ = writeln!(
+            out,
+            "node {} {} {} {} {} {} {} {}",
+            id(&node.name),
+            point(l.nodes[i]),
+            pair(s.nodes[i].size),
+            label.map_or(id(&node.name), value),
+            word(&a, K::style, "solid"),
+            word(&a, K::shape, "ellipse"),
+            word(&a, K::color, "black"),
+            word(&a, K::fillcolor, "lightgrey"),
+        );
     }
     for (i, e) in s.g.edges.iter().enumerate() {
         let a = s.g.attrs(e.attrs);
-        out.push_str("\nedge ");
-        id(out, &s.g.nodes[e.tail as usize].name);
-        out.push(' ');
-        id(out, &s.g.nodes[e.head as usize].name);
+        let [tail, head] = [e.tail, e.head].map(|n| id(&s.g.nodes[n as usize].name));
         let points = edge(s, l, i, &a).map_or(vec![], |d| d.points);
-        let _ = write!(out, " {}", points.len());
-        points.iter().for_each(|&p| point(out, p));
-        if let (Some(p), Some(v)) = (l.labels[i], a.val(K::label)) {
-            out.push(' ');
-            value(out, v);
-            point(out, p);
+        let _ = write!(out, "edge {tail} {head} {}", points.len());
+        for p in points {
+            let _ = write!(out, " {}", point(p));
         }
-        word(out, &a, K::style, "solid");
-        word(out, &a, K::color, "black");
+        if let (Some(p), Some(v)) = (l.labels[i], a.val(K::label)) {
+            let _ = write!(out, " {} {}", value(v), point(p));
+        }
+        let (style, color) = (word(&a, K::style, "solid"), word(&a, K::color, "black"));
+        let _ = writeln!(out, " {style} {color}");
     }
-    out.push_str("\nstop\n");
+    out.push_str("stop\n");
 }
 
 /// DOT again, with positions added.
 pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
     let g = s.g;
-    let show = |x: f64| {
-        let mut t = String::new();
-        num(&mut t, x);
-        t
-    };
-    let point = |p: Pt| show(p.0) + "," + &show(l.size.1 - p.1);
-    let bb = |p: Pt, q: Pt| ("bb", point((p.0, q.1)) + "," + &point((q.0, p.1)));
+    let point = |p: Pt| format!("{},{}", n(p.0), n(l.size.1 - p.1));
+    let bb = |(p, q): (Pt, Pt)| ("bb", format!("{},{}", point((p.0, q.1)), point((q.0, p.1))));
     out.push_str(if g.strict { "strict " } else { "" });
-    open(out, g, 0, if g.directed { "digraph" } else { "graph" }, &[bb((0.0, 0.0), l.size)]);
-    for (n, (art, &at)) in g.nodes.iter().zip(s.nodes.iter().zip(&l.nodes)) {
-        out.push('\t');
-        id(out, &n.name);
-        let (w, h) = art.size;
-        let new = [("height", show(h / 72.0)), ("pos", point(at)), ("width", show(w / 72.0))];
-        attrs(out, g, n.attrs, &new);
+    let kind = if g.directed { "digraph" } else { "graph" };
+    open(out, g, 0, kind, &[bb(((0.0, 0.0), l.size))]);
+    for (i, node) in g.nodes.iter().enumerate() {
+        let (w, h) = s.nodes[i].size;
+        let [w, h] = [w, h].map(|x| n(x / 72.0).to_string());
+        let new = [("height", h), ("pos", point(l.nodes[i])), ("width", w)];
+        let _ = write!(out, "\t{}", id(&node.name));
+        attrs(out, g, node.attrs, &new);
     }
 
     // Subgraphs nested as in the source; an index past the end closes one.
@@ -112,39 +88,33 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
             out.push_str("\t}\n");
             continue;
         };
-        let cluster = s.clusters.binary_search_by_key(&i, |c| c.0).ok();
-        let new: Vec<_> =
-            cluster.map(|c| bb(l.clusters[c].0, l.clusters[c].1)).into_iter().collect();
+        let cluster = s.clusters.binary_search_by_key(&i, |c| c.0);
+        let new: Vec<_> = cluster.iter().map(|&c| bb(l.clusters[c])).collect();
         open(out, g, i, "\tsubgraph", &new);
         for &n in &sub.nodes {
-            out.push('\t');
-            id(out, &g.nodes[n as usize].name);
-            out.push_str(";\n");
+            let _ = writeln!(out, "\t{};", id(&g.nodes[n as usize].name));
         }
         todo.push(usize::MAX);
         todo.extend(&kids[i]);
     }
 
     for (i, e) in g.edges.iter().enumerate() {
-        out.push('\t');
-        id(out, &g.nodes[e.tail as usize].name);
-        out.push_str(if g.directed { " -> " } else { " -- " });
-        id(out, &g.nodes[e.head as usize].name);
+        let [tail, head] = [e.tail, e.head].map(|n| id(&g.nodes[n as usize].name));
+        let _ = write!(out, "\t{tail} {} {head}", if g.directed { "->" } else { "--" });
         let mut new = vec![];
         if let Some(d) = edge(s, l, i, &g.attrs(e.attrs)) {
-            let mut pos: Vec<_> = d.points.iter().map(|&p| point(p)).collect();
+            let mut pos = vec![];
             let [tail, head] = d.ends.map(|e| e.0);
-            if head != d.points[d.points.len() - 1] {
-                pos.insert(0, "e,".to_string() + &point(head));
-            }
             if tail != d.points[0] {
-                pos.insert(0, "s,".to_string() + &point(tail));
+                pos.push(format!("s,{}", point(tail)));
             }
+            if head != d.points[d.points.len() - 1] {
+                pos.push(format!("e,{}", point(head)));
+            }
+            pos.extend(d.points.iter().map(|&p| point(p)));
             new.push(("pos", pos.join(" ")));
         }
-        if let Some(p) = l.labels[i] {
-            new.push(("lp", point(p)));
-        }
+        new.extend(l.labels[i].map(|p| ("lp", point(p))));
         attrs(out, g, e.attrs, &new);
     }
     out.push_str("}\n");
@@ -153,35 +123,22 @@ pub fn dot(s: &Scene, l: &Layout, out: &mut String) {
 /// The start of a graph or subgraph.
 fn open(out: &mut String, g: &Graph, sub: usize, kind: &str, new: &[(&str, String)]) {
     let sub = &g.subs[sub];
-    let _ = write!(out, "{kind} ");
-    if !sub.name.is_empty() {
-        id(out, &sub.name);
-        out.push(' ');
-    }
-    out.push_str("{\n\tgraph");
+    let name = if sub.name.is_empty() { "".into() } else { id(&sub.name) + " " };
+    let _ = write!(out, "{kind} {name}{{\n\tgraph");
     attrs(out, g, sub.attrs, new);
 }
 
 /// ` [a=b, ...];`, with `new` values taking the place of old ones.
 fn attrs(out: &mut String, g: &Graph, head: u32, new: &[(&str, String)]) {
     let mut seen: Vec<&str> = new.iter().map(|n| n.0).collect();
-    out.push_str(" [");
-    for (k, v) in new {
-        let _ = write!(out, "{k}=\"{v}\", ");
-    }
+    let mut list: Vec<_> = new.iter().map(|(k, v)| format!("{k}=\"{v}\"")).collect();
     for (k, v) in g.all_attrs(head) {
         if !seen.contains(&k) {
             seen.push(k);
-            id(out, k);
-            out.push('=');
-            value(out, v);
-            out.push_str(", ");
+            list.push(format!("{}={}", id(k), value(v)));
         }
     }
-    if out.ends_with(", ") {
-        out.truncate(out.len() - 2);
-    }
-    out.push_str("];\n");
+    let _ = writeln!(out, " [{}];", list.join(", "));
 }
 
 #[cfg(test)]
