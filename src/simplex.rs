@@ -64,8 +64,7 @@ struct Forest {
 }
 
 /// Integer `x` minimising the total penalty, each connected component shifted to start at 0.
-/// `start` is an optional guess; it affects speed, never the optimum.
-pub fn solve(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Vec<i64> {
+pub fn solve(n: usize, arcs: &[Arc]) -> Vec<i64> {
     let mut number = vec![NONE; n];
     let mut names = Vec::with_capacity(n);
     for v in arcs.iter().flat_map(|a| [a.u, a.v]).chain(0..n as u32) {
@@ -76,17 +75,10 @@ pub fn solve(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Vec<i64> {
     }
     let renumber = |a: &Arc| Arc { u: number[a.u as usize], v: number[a.v as usize], ..*a };
     let arcs = arcs.iter().filter(|a| a.u != a.v).map(renumber).collect();
-    let t = optimum(arcs, names.iter().map(|&v| start.map_or(0, |s| s[v])).collect());
+    let t = optimum(n, arcs);
 
     // Connected components as disjoint sets.
     let mut set: Vec<usize> = (0..n).collect();
-    fn find(set: &mut [usize], mut v: usize) -> usize {
-        while set[v] != v {
-            set[v] = set[set[v]];
-            v = set[v];
-        }
-        v
-    }
     for a in &t.arcs {
         let (u, v) = (find(&mut set, a.u as usize), find(&mut set, a.v as usize));
         set[u.max(v)] = u.min(v);
@@ -103,7 +95,16 @@ pub fn solve(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Vec<i64> {
     x
 }
 
-fn optimum(mut arcs: Vec<Arc>, x: Vec<i64>) -> Forest {
+/// The root of `v` in a forest of disjoint sets.
+pub fn find(set: &mut [usize], mut v: usize) -> usize {
+    while set[v] != v {
+        set[v] = set[set[v]];
+        v = set[v];
+    }
+    v
+}
+
+fn optimum(n: usize, mut arcs: Vec<Arc>) -> Forest {
     // Halving stops at blocks of 16 nodes.
     let level = |a: &Arc| (32 - (a.u ^ a.v).leading_zeros()).max(4);
     // Blocks in post order: a block's arcs follow those of its halves.
@@ -112,7 +113,6 @@ fn optimum(mut arcs: Vec<Arc>, x: Vec<i64>) -> Forest {
     // Beyond any sum of penalties, yet safe to add to.
     arcs.iter_mut().filter(|a| a.under >= HARD).for_each(|a| a.under = i64::MAX / 4);
 
-    let n = x.len();
     let mut first = vec![0; n + 1];
     arcs.iter().flat_map(|a| [a.u, a.v]).for_each(|v| first[v as usize] += 1);
     let mut sum = 0;
@@ -133,12 +133,7 @@ fn optimum(mut arcs: Vec<Arc>, x: Vec<i64>) -> Forest {
         first,
         touching,
         // One more node closes the ring.
-        nodes: x
-            .into_iter()
-            .chain([0])
-            .zip(1..)
-            .map(|(x, next)| Node { x, depth: 0, next })
-            .collect(),
+        nodes: (0..=n as u32).map(|v| Node { x: 0, depth: 0, next: v + 1 }).collect(),
         links: vec![Link { parent: NONE, arc: NONE, up: 0, down: 0 }; n],
         prev: (0..=n as u32).map(|v| v.checked_sub(1).unwrap_or(n as u32)).collect(),
         tree: (0..n as u32).collect(),
@@ -348,11 +343,10 @@ mod tests {
     }
 
     /// Solves and proves optimality: a balanced flow within bounds whose value equals the cost.
-    fn check(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> i64 {
-        let x = start.map_or_else(|| vec![0; n], |s| s.to_vec());
+    fn check(n: usize, arcs: &[Arc]) -> i64 {
         let loops = |a: &&Arc| a.u != a.v;
         let Forest { mut flow, arcs, nodes, links, .. } =
-            optimum(arcs.iter().filter(loops).copied().collect(), x);
+            optimum(n, arcs.iter().filter(loops).copied().collect());
         let x: Vec<i64> = nodes.iter().map(|node| node.x).collect();
         for (v, link) in links.iter().enumerate().filter(|(_, link)| link.parent != NONE) {
             let i = link.arc as usize;
@@ -367,7 +361,7 @@ mod tests {
         assert!(excess.iter().all(|&e| e == 0));
         let c = cost(&arcs, &x);
         assert_eq!(c, arcs.iter().zip(&flow).map(|(a, f)| -a.len * f).sum::<i64>());
-        assert_eq!(c, cost(&arcs, &solve(n, &arcs, start)));
+        assert_eq!(c, cost(&arcs, &solve(n, &arcs)));
         c
     }
 
@@ -392,7 +386,7 @@ mod tests {
                 for v in row.clone() {
                     let up = row.start - width;
                     let links = if real[v] { 1 + rng.below(3) } else { 1 };
-                    let first = if rng.below(10) == 0 { rng.below(width) } else { v % width };
+                    let first = if rng.below(100) == 0 { rng.below(width) } else { v % width };
                     for k in 0..links {
                         let u = up + if k == 0 { first } else { (first + rng.below(9)) % width };
                         let w = [8, 2, 1][real[u] as usize + real[v] as usize];
@@ -434,9 +428,7 @@ mod tests {
                     best = best.min(cost(&arcs, &x));
                 }
             }
-            let guess: Vec<i64> = (0..n).map(|_| rng.below(9) as i64).collect();
-            assert_eq!(check(n, &arcs, None), check(n, &arcs, Some(&guess)));
-            assert!(check(n, &arcs, None) <= best);
+            assert!(check(n, &arcs) <= best);
         }
     }
 
@@ -444,7 +436,7 @@ mod tests {
     fn placements_are_optimal() {
         for seed in 1..6 {
             let (n, arcs) = placement(12, 15, seed);
-            check(n, &arcs, None);
+            check(n, &arcs);
         }
     }
 
@@ -453,7 +445,7 @@ mod tests {
         let n = 50_000;
         let mut arcs: Vec<Arc> = (1..n - 1).rev().map(|v| arc(v - 1, v, 1, 1, HARD)).collect();
         arcs.push(arc(0, n - 2, 1, 3, HARD));
-        let x = solve(n, &arcs, None);
+        let x = solve(n, &arcs);
         assert_eq!((x[0], x[n - 2], x[n - 1]), (0, n as i64 - 2, 0));
     }
 
@@ -461,10 +453,10 @@ mod tests {
     #[test]
     #[ignore]
     fn bench() {
-        for (ranks, width) in [(20, 50), (40, 100), (100, 200)] {
+        for (ranks, width) in [(40, 50), (100, 200), (2000, 100)] {
             let (n, arcs) = placement(ranks, width, 1);
             let t = std::time::Instant::now();
-            let c = cost(&arcs, &solve(n, &arcs, None));
+            let c = cost(&arcs, &solve(n, &arcs));
             println!("{n} nodes {} arcs cost {c}: {:?}", arcs.len(), t.elapsed());
         }
     }

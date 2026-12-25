@@ -2,7 +2,7 @@
 //!
 //! One `simplex::solve` problem: edges want to be short, and each cluster has a top and a bottom
 //! variable around its members that want to be close.
-use crate::simplex::{Arc, HARD, solve};
+use crate::simplex::{Arc, HARD, find, solve};
 use crate::types::{Input, RankKind};
 use std::collections::BTreeSet;
 
@@ -23,7 +23,7 @@ pub fn assign(input: &Input) -> Vec<i64> {
         }
         let level = levels(count, &arcs);
         let length = |a: &Arc| a.over as i128 * (level[a.v as usize] - level[a.u as usize]) as i128;
-        (arcs.iter().map(length).sum::<i128>(), any, level, arcs)
+        (arcs.iter().map(length).sum::<i128>(), any, arcs)
     };
     // Depth-first order keeps the first node of a cycle on top, as readers expect, but can stretch
     // a tangled graph to many times the height it needs.
@@ -34,19 +34,10 @@ pub fn assign(input: &Input) -> Vec<i64> {
             best = other;
         }
     }
-    let (_, _, level, arcs) = best;
-    let arcs = nearby(count, &arcs);
-    let mut x = solve(count, &arcs, Some(&level));
+    let arcs = nearby(count, &best.2);
+    let mut x = solve(count, &arcs);
     balance(&mut x, &var[..n], &arcs);
     (0..n).map(|v| x[var[v]]).collect()
-}
-
-fn find(set: &mut [usize], mut v: usize) -> usize {
-    while set[v] != v {
-        set[v] = set[set[v]];
-        v = set[v];
-    }
-    v
 }
 
 /// The variable of each node, the number of edges that count, and all terms of the problem, those

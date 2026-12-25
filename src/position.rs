@@ -206,7 +206,7 @@ fn exact(arcs: &[Arc], x: &mut [i64]) {
             kept.push(Arc { u, len, ..*a });
         }
     }
-    let best = solve(x.len(), &kept, None);
+    let best = solve(x.len(), &kept);
     for v in (0..x.len()).filter(|&v| linked[v]) {
         x[v] = best[v];
     }
