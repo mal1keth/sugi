@@ -1,11 +1,488 @@
 //! Draws edges as Bezier curves through the free space between vertices.
+//!
+//! Every layer an edge passes is a gate, as wide as the space between the nodes either side of its
+//! bend. The shortest path through the gates (a taut string) is found in linear time, then rounded
+//! by cubics that are functions of y, which makes staying inside the gates cheap to check.
 use crate::{
     position::Coords,
-    types::{Input, Layers, Pt},
+    types::{Input, Kind, Layers, Port, Pt, Splines},
 };
+use std::collections::VecDeque;
+
+/// Free space kept beside nodes and between edges squeezed past the same node.
+const CLEAR: f64 = 4.0;
 
 /// Curves and label centres, one per input edge.
 pub fn route(input: &Input, layers: &Layers, at: &Coords) -> (Vec<Vec<Pt>>, Vec<Option<Pt>>) {
-    let _ = (input, layers, at);
-    todo!()
+    let mut labels = vec![None; input.edges.len()];
+    for (v, p) in layers.verts.iter().zip(&at.verts) {
+        if let Kind::Label(e) = v.kind {
+            labels[e as usize] = Some((p.0 + (v.right - v.left) / 2.0, p.1));
+        }
+    }
+    let mut curves = vec![Vec::new(); input.edges.len()];
+    if input.splines == Splines::None {
+        return (curves, labels);
+    }
+    let paths = &layers.paths;
+    let key = |e: usize| {
+        let p = &paths[e];
+        let (a, b) = (p.first().copied(), p.last().copied());
+        (a.min(b), a.max(b), p.get(1).filter(|_| p.len() > 2))
+    };
+    let mut edges: Vec<usize> = (0..curves.len()).filter(|&e| !paths[e].is_empty()).collect();
+    edges.sort_by_key(|&e| key(e));
+    let (free, solid) = surroundings(layers, at);
+    let mut router = Router { input, layers, at, free, solid, gates: vec![], out: vec![] };
+    for group in edges.chunk_by(|&a, &b| key(a) == key(b)) {
+        let mut reach = 0.0;
+        for (i, &e) in group.iter().enumerate() {
+            let path = &paths[e];
+            router.out.clear();
+            if path.len() == 1 {
+                labels[e] = router.around(e, path[0], &mut reach);
+            } else if router.rank(path[0]) == router.rank(path[1]) {
+                router.beside(e, path, (i, group.len()), labels[e]);
+            } else {
+                router.down(e, path, (i, group.len()));
+            }
+            curves[e] = router.out.clone();
+        }
+    }
+    (curves, labels)
+}
+
+/// Distance between `n` parallel edges.
+pub fn fan(input: &Input, n: usize) -> f64 {
+    input.nodesep / 2.0 / (1.0 + n as f64 / 16.0)
+}
+
+/// For each vertex the free interval around it on its layer, and the number of nodes and labels
+/// there up to and including it.
+fn surroundings(layers: &Layers, at: &Coords) -> (Vec<(f64, f64)>, Vec<u32>) {
+    let mut free = vec![(f64::NEG_INFINITY, f64::INFINITY); layers.verts.len()];
+    let mut solid = vec![0; free.len()];
+    for row in &layers.ranks {
+        walls(layers, at, 1.0, row.iter(), |v, x| free[v].0 = x);
+        walls(layers, at, -1.0, row.iter().rev(), |v, x| free[v].1 = -x);
+        let mut n = 0;
+        for &v in row {
+            n += u32::from(matches!(layers.verts[v as usize].kind, Kind::Node(_) | Kind::Label(_)));
+            solid[v as usize] = n;
+        }
+    }
+    (free, solid)
+}
+
+/// Reports how far each vertex of a row can see against the scan direction, `s` times x.
+/// Bends do not block the view, but each keeps its distance so that edges stay apart.
+fn walls<'a>(
+    layers: &Layers,
+    at: &Coords,
+    s: f64,
+    row: impl Iterator<Item = &'a u32>,
+    mut set: impl FnMut(usize, f64),
+) {
+    let mut wall = f64::NEG_INFINITY;
+    let mut last = None;
+    let border = |c: u32, side: f64| {
+        let (a, b) = at.clusters[c as usize];
+        s * if s * side > 0.0 { b.0 } else { a.0 }
+    };
+    for v in row.map(|&v| v as usize) {
+        let vert = &layers.verts[v];
+        let x = s * at.verts[v].0;
+        let (near, far) = if s > 0.0 { (vert.left, vert.right) } else { (vert.right, vert.left) };
+        // Borders of the clusters left behind and entered.
+        let mut c = vert.cluster;
+        while last != c {
+            let out = last > c;
+            let side = if out { &mut last } else { &mut c };
+            let Some(k) = *side else { break };
+            wall = wall.max(border(k, if out { 1.0 } else { -1.0 }) + CLEAR);
+            *side = at.parents[k as usize];
+        }
+        last = vert.cluster;
+        match vert.kind {
+            Kind::Spine(_) => {}
+            Kind::Bend(_) => {
+                wall = wall.min(x);
+                set(v, wall);
+                wall += CLEAR;
+            }
+            Kind::Node(_) => {
+                set(v, wall.min(x - near));
+                wall = x + far + CLEAR;
+            }
+            // An edge keeps to one side of its own label.
+            Kind::Label(_) => {
+                set(v, if near > far { x } else { wall.min(x) });
+                wall = x + far + CLEAR;
+            }
+        }
+    }
+}
+
+struct Router<'a> {
+    input: &'a Input,
+    layers: &'a Layers,
+    at: &'a Coords,
+    free: Vec<(f64, f64)>,
+    solid: Vec<u32>,
+    gates: Vec<Gate>,
+    out: Vec<Pt>,
+}
+
+/// The string must cross height `y` between `left` and `right`.
+#[derive(Clone, Copy)]
+struct Gate {
+    y: f64,
+    left: f64,
+    right: f64,
+}
+
+impl Router<'_> {
+    fn rank(&self, v: u32) -> usize {
+        self.layers.verts[v as usize].rank as usize
+    }
+
+    /// Where a port sits.
+    fn port(&self, v: u32, port: &Port) -> Pt {
+        let c = self.at.verts[v as usize];
+        (c.0 + port.at.0, c.1 + port.at.1)
+    }
+
+    fn size(&self, v: u32) -> (f64, f64) {
+        match self.layers.verts[v as usize].kind {
+            Kind::Node(n) => self.input.nodes[n as usize],
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// The `i`th of `n` parallel edges between different layers.
+    fn down(&mut self, e: usize, path: &[u32], (i, n): (usize, usize)) {
+        let edge = &self.input.edges[e];
+        let (top, bottom) = (path[0], path[path.len() - 1]);
+        let up = self.layers.verts[top as usize].kind != Kind::Node(edge.tail as u32);
+        let (a, b) = (&edge.tail_port, &edge.head_port);
+        let (a, b) = if up { (b, a) } else { (a, b) };
+        let toward = |v: u32, p: &Port| self.port(v, p).0;
+        let (lead, start, enter) = self.leave(top, a, 1.0, toward(bottom, b));
+        let (tail, end, exit) = self.leave(bottom, b, -1.0, toward(top, a));
+        self.out.extend(lead);
+
+        self.gates.clear();
+        // Parallel edges share the gates, side by side.
+        let mut gate = |y: f64, v: u32| {
+            let (mut left, mut right) = self.free[v as usize];
+            if (left.is_finite() || right.is_finite()) && y > start.1 + 0.5 && y < end.1 - 0.5 {
+                let step = fan(self.input, n).min((right - left) / 2.0 / n as f64);
+                left += step * i as f64;
+                right -= step * (n - 1 - i) as f64;
+                self.gates.push(Gate { y, left, right });
+            }
+        };
+        let band = |v: u32| self.at.bands[self.layers.verts[v as usize].rank as usize];
+        gate(band(top).1, top);
+        for &v in &path[1..path.len() - 1] {
+            let (y0, y1) = band(v);
+            gate(y0, v);
+            if y1 > y0 + 1.0 {
+                gate(y1, v);
+            }
+        }
+        gate(band(bottom).0, bottom);
+
+        if self.out.is_empty() {
+            self.out.push(start);
+        }
+        if end.1 - start.1 < 1.0 || self.input.splines == Splines::Line {
+            self.line(end);
+        } else if self.input.splines == Splines::Ortho {
+            self.steps(end, e);
+        } else {
+            let knots = taut(start, end, &self.gates);
+            if self.input.splines == Splines::Polyline {
+                knots[1..].iter().for_each(|&k| self.line(k));
+            } else {
+                let offset = fan(self.input, n) * (i as f64 - (n - 1) as f64 / 2.0);
+                self.smooth(&knots, enter, exit, offset);
+            }
+        }
+        self.out.extend(tail.iter().rev().skip(1));
+        if up {
+            self.out.reverse();
+        }
+    }
+
+    /// How an edge gets from its port to the open: a curve around the node if the port faces the
+    /// wrong way, the point it then starts from, and its direction (dx/dy) there if that matters.
+    /// `s` is 1 for edges going down, -1 for up.
+    fn leave(&self, v: u32, port: &Port, s: f64, toward: f64) -> (Vec<Pt>, Pt, Option<f64>) {
+        let p = self.port(v, port);
+        let Some((dx, dy)) = port.side else { return (vec![], p, None) };
+        if dy * s > 0.1 || matches!(self.input.splines, Splines::Line | Splines::Ortho) {
+            return (vec![], p, Some(dx / dy.abs().max(0.1) * s));
+        }
+        let turn = if dx != 0.0 { dx.signum() } else { (toward - p.0).signum() };
+        let ((left, right), x) = (self.free[v as usize], self.at.verts[v as usize].0);
+        let edge = x + turn * self.size(v).0 / 2.0;
+        let room = if turn > 0.0 { right - edge } else { edge - left };
+        let lane = edge + turn * (room / 2.0).clamp(1.0, self.input.nodesep / 2.0);
+        let band = self.at.bands[self.rank(v)];
+        let out = if s > 0.0 { band.1 + 2.0 } else { band.0 - 2.0 };
+        let mut lead = vec![p];
+        if dy * s < -0.1 {
+            let over = p.1 - s * CLEAR * 2.0;
+            lead.extend([(p.0, over), (lane, over), (lane, p.1)]);
+        } else {
+            let y = p.1 + s * (out - p.1).abs().min(CLEAR * 2.0);
+            lead.extend([((p.0 + lane) / 2.0, p.1), (lane, (p.1 + y) / 2.0), (lane, y)]);
+        }
+        line(&mut lead, (lane, out));
+        (lead, (lane, out), Some(0.0))
+    }
+
+    /// An edge between neighbours on one layer, or over the top of what is between them.
+    fn beside(&mut self, e: usize, path: &[u32], (i, n): (usize, usize), label: Option<Pt>) {
+        let edge = &self.input.edges[e];
+        let (a, b) = (self.port(path[0], &edge.tail_port), self.port(path[1], &edge.head_port));
+        let (u, v) = (path[0] as usize, path[1] as usize);
+        let between = self.solid[u].abs_diff(self.solid[v]);
+        let faces = |p: &Port, s: f64| p.side.is_some_and(|d| d.1 * s > 0.5);
+        let under = faces(&edge.tail_port, 1.0) && faces(&edge.head_port, 1.0);
+        self.out.push(a);
+        if self.input.splines == Splines::Line || (between <= 1 && label.is_none() && !under) {
+            let bow = fan(self.input, n) * (i as f64 - (n - 1) as f64 / 2.0) * 4.0 / 3.0;
+            let reach = (b.0 - a.0) / 3.0;
+            let pull = |p: Pt, port: &Port, dx: f64| match port.side {
+                Some(d) => (p.0 + d.0 * reach.abs(), p.1 + d.1 * reach.abs()),
+                None => (p.0 + dx, p.1 + bow),
+            };
+            let c = pull(a, &edge.tail_port, reach);
+            self.out.extend([c, pull(b, &edge.head_port, -reach), b]);
+            return;
+        }
+        let band = self.at.bands[self.rank(path[0])];
+        let span = f64::from(between);
+        let rise = CLEAR * (1 + i) as f64 + self.input.ranksep / 2.0 * span / (span + 4.0);
+        let y = match (label, edge.label) {
+            (Some(p), Some(l)) => p.1 + l.1 / 2.0 + 1.0,
+            _ if under => band.1 + rise,
+            _ => band.0 - rise,
+        };
+        let (left, right) = if a.0 < b.0 { (u, v) } else { (v, u) };
+        let mid = (a.0 + b.0) / 2.0;
+        let mut x = (self.free[left].1.min(mid), self.free[right].0.max(mid));
+        if left == v {
+            x = (x.1, x.0);
+        }
+        if self.input.splines == Splines::Curved {
+            // Quarter ellipses.
+            let k = 0.55;
+            let mut bend = |p: Pt, q: Pt, vertical: bool| {
+                let (dx, dy) = ((q.0 - p.0) * k, (q.1 - p.1) * k);
+                let ends = [(p.0, p.1 + dy), (q.0 - dx, q.1), (p.0 + dx, p.1), (q.0, q.1 - dy)];
+                self.out.extend(if vertical {
+                    [ends[0], ends[1], q]
+                } else {
+                    [ends[2], ends[3], q]
+                });
+            };
+            bend(a, (x.0, y), true);
+            line(&mut self.out, (x.1, y));
+            let mut bend = |p: Pt, q: Pt| {
+                let (dx, dy) = ((q.0 - p.0) * k, (q.1 - p.1) * k);
+                self.out.extend([(p.0 + dx, p.1), (q.0, q.1 - dy), q]);
+            };
+            bend((x.1, y), b);
+        } else {
+            [(a.0, y), (b.0, y), b].iter().for_each(|&p| self.line(p));
+        }
+    }
+
+    /// A self-loop on the right, outside those already drawn up to `reach`. Returns its label.
+    fn around(&mut self, e: usize, v: u32, reach: &mut f64) -> Option<Pt> {
+        let edge = &self.input.edges[e];
+        let (a, b) = (self.port(v, &edge.tail_port), self.port(v, &edge.head_port));
+        let ((w, h), sep) = (self.size(v), self.input.nodesep);
+        let c = self.at.verts[v as usize];
+        let x = c.0 + w / 2.0 + *reach + sep * 0.75;
+        let y = h * (0.2 + 0.2 * *reach / (*reach + 2.0 * sep));
+        *reach += sep + edge.label.map_or(0.0, |l| l.0);
+        self.out.push(a);
+        if self.input.splines == Splines::Ortho {
+            let corners = [(a.0, c.1 - y), (x, c.1 - y), (x, c.1 + y), (b.0, c.1 + y), b];
+            corners.iter().for_each(|&p| self.line(p));
+        } else {
+            let pull = |p: Pt, port: &Port, y: f64| match port.side {
+                Some(d) => (p.0 + d.0 * sep, p.1 + d.1 * sep),
+                None => ((p.0 + x) / 2.0, c.1 + y),
+            };
+            self.out.extend([pull(a, &edge.tail_port, -y * 1.5), (x, c.1 - y), (x, c.1)]);
+            self.out.extend([(x, c.1 + y), pull(b, &edge.head_port, y * 1.5), b]);
+        }
+        edge.label.map(|l| (x + sep / 8.0 + l.0 / 2.0, c.1))
+    }
+
+    fn line(&mut self, to: Pt) {
+        line(&mut self.out, to);
+    }
+
+    /// Axis-parallel route: straight down, stepping aside only where a gate demands it.
+    fn steps(&mut self, end: Pt, e: usize) {
+        let mut at = *self.out.last().unwrap();
+        // Spread the horizontal parts of different edges over the space between layers.
+        let share = 0.2 + 0.6 * (e as f64 * 0.618_034).fract();
+        for i in 0..=self.gates.len() {
+            let gate = self.gates.get(i).copied();
+            let gate = gate.unwrap_or(Gate { y: end.1, left: end.0, right: end.0 });
+            let x = at.0.min(gate.right).max(gate.left);
+            if x != at.0 {
+                let y = at.1 + (gate.y - at.1) * share;
+                self.line((at.0, y));
+                self.line((x, y));
+            }
+            at = (x, gate.y);
+        }
+        self.line(end);
+    }
+
+    /// Rounds the string into few cubics that still pass the gates.
+    fn smooth(&mut self, knots: &[Pt], enter: Option<f64>, exit: Option<f64>, offset: f64) {
+        let n = knots.len();
+        let first = slope(knots[0], knots[1]);
+        let last = slope(knots[n - 2], knots[n - 1]);
+        if n == 2 && offset != 0.0 {
+            // A parallel edge without corners: bow it as far as the gates allow.
+            let bow = 4.0 * offset / (knots[1].1 - knots[0].1);
+            for bow in [bow, bow / 2.0, bow / 4.0, bow / 8.0] {
+                let ends = [(knots[0], first + bow), (knots[1], last - bow)];
+                if self.clear(ends[0], ends[1], &mut 0) {
+                    return self.cubic(ends[0], ends[1]);
+                }
+            }
+        }
+        let mut dirs = vec![enter.unwrap_or(first)];
+        dirs.extend(knots.windows(3).map(|k| {
+            // Weighted harmonic mean: keeps x monotone between knots (Fritsch and Butland).
+            let (s, t) = (slope(k[0], k[1]), slope(k[1], k[2]));
+            let (h, i) = (k[1].1 - k[0].1, k[2].1 - k[1].1);
+            if s * t <= 0.0 { 0.0 } else { 3.0 * (h + i) / ((2.0 * i + h) / s + (i + 2.0 * h) / t) }
+        }));
+        dirs.push(exit.unwrap_or(last));
+        let ends: Vec<(Pt, f64)> = knots.iter().copied().zip(dirs).collect();
+        let mut gate = 0;
+        let mut i = 0;
+        while i + 1 < n {
+            // Skip as many knots as one cubic can; doubling the reach keeps this linear.
+            let mut j = i;
+            let mut step = 1;
+            while j + 1 < n && self.clear(ends[i], ends[(i + step).min(n - 1)], &mut gate.clone()) {
+                j = (i + step).min(n - 1);
+                step *= 2;
+            }
+            if j > i {
+                self.cubic(ends[i], ends[j]);
+            } else {
+                j = i + 1;
+                self.tight(ends[i], ends[j], gate);
+            }
+            while self.gates.get(gate).is_some_and(|g| g.y <= ends[j].0.1) {
+                gate += 1;
+            }
+            i = j;
+        }
+    }
+
+    /// Joins two knots by their straight line, rounding only a bit at each end.
+    fn tight(&mut self, a: (Pt, f64), b: (Pt, f64), gate: usize) {
+        let s = slope(a.0, b.0);
+        let part = |t: f64| ((a.0.0 + (b.0.0 - a.0.0) * t, a.0.1 + (b.0.1 - a.0.1) * t), s);
+        let sizes = || [0.5, 0.25, 0.125, 0.0625].into_iter();
+        let head = sizes().find(|&t| self.clear(a, part(t), &mut gate.clone()));
+        let tail = sizes().find(|&t| self.clear(part(1.0 - t), b, &mut gate.clone()));
+        if let Some(t) = head {
+            self.cubic(a, part(t));
+        }
+        if head.unwrap_or(0.0) + tail.unwrap_or(0.0) < 1.0 {
+            self.line(part(1.0 - tail.unwrap_or(0.0)).0);
+        }
+        if let Some(t) = tail {
+            self.cubic(part(1.0 - t), b);
+        }
+    }
+
+    /// Whether the cubic x(y) with these end points and slopes passes the gates between them.
+    /// `gate` is moved up to the first gate past `a`.
+    fn clear(&self, (a, da): (Pt, f64), (b, db): (Pt, f64), gate: &mut usize) -> bool {
+        let h = b.1 - a.1;
+        let (p1, p2) = (a.0 + da * h / 3.0, b.0 - db * h / 3.0);
+        while self.gates.get(*gate).is_some_and(|g| g.y <= a.1) {
+            *gate += 1;
+        }
+        self.gates[*gate..].iter().take_while(|g| g.y < b.1).all(|g| {
+            let t = (g.y - a.1) / h;
+            let u = 1.0 - t;
+            let x = u * u * u * a.0 + 3.0 * u * t * (u * p1 + t * p2) + t * t * t * b.0;
+            x > g.left - CLEAR / 2.0 && x < g.right + CLEAR / 2.0
+        })
+    }
+
+    fn cubic(&mut self, (a, da): (Pt, f64), (b, db): (Pt, f64)) {
+        let h = (b.1 - a.1) / 3.0;
+        self.out.extend([(a.0 + da * h, a.1 + h), (b.0 - db * h, b.1 - h), b]);
+    }
+}
+
+/// Extends a curve by a straight segment.
+fn line(out: &mut Vec<Pt>, to: Pt) {
+    let from = *out.last().unwrap();
+    let part = |t: f64| (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+    out.extend([part(1.0 / 3.0), part(2.0 / 3.0), to]);
+}
+
+/// dx/dy
+fn slope(a: Pt, b: Pt) -> f64 {
+    (b.0 - a.0) / (b.1 - a.1)
+}
+
+/// Shortest path from `start` to `end` through gates of increasing y (the funnel algorithm).
+fn taut(start: Pt, end: Pt, gates: &[Gate]) -> Vec<Pt> {
+    let mut knots = vec![start];
+    // From the last knot, the tightest strings along the left and the right ends of the gates.
+    let mut sides = [VecDeque::new(), VecDeque::new()];
+    let goal = Gate { y: end.1, left: end.0, right: f64::INFINITY };
+    for gate in gates.iter().chain([&goal]) {
+        for (k, x, s) in [(0, gate.left, 1.0), (1, gate.right, -1.0)] {
+            if x.is_infinite() {
+                continue;
+            }
+            let p = (x, gate.y);
+            while let Some(&b) = sides[k].back() {
+                let n = sides[k].len();
+                let a = if n > 1 { sides[k][n - 2] } else { knots[knots.len() - 1] };
+                if s * (slope(b, p) - slope(a, b)) < 0.0 {
+                    break;
+                }
+                sides[k].pop_back();
+            }
+            sides[k].push_back(p);
+            while sides[k].len() == 1 {
+                // Seen straight from the last knot: whatever it passes on the other side is a corner.
+                let last = knots[knots.len() - 1];
+                let Some(&q) = sides[1 - k].front() else { break };
+                if s * (slope(last, p) - slope(last, q)) < 0.0 {
+                    break;
+                }
+                knots.push(q);
+                sides[1 - k].pop_front();
+                if q.1 >= p.1 {
+                    sides[k].clear();
+                }
+            }
+        }
+    }
+    knots.extend(&sides[0]);
+    knots
 }
