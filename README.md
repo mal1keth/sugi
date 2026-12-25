@@ -17,13 +17,13 @@ Benchmarks: to be added.
 
 `-T` takes `svg` (the default), `plain` or `dot` (the input with positions added). `-O` writes
 `graph.gv.svg` next to each input and `-v` prints the time spent in each phase. As a library:
-`parse::parse`, `scene::build`, `layout`, then `svg::draw`.
+`parse::parse`, `scene::build`, `layout`, `Scene::finish`, then `svg::draw`.
 
 ## Supported
 
 - The whole DOT grammar, in UTF-8 or Latin-1, with several graphs per file.
 - `rankdir`, `nodesep`, `ranksep`, `rank=same|min|max|source|sink`, nested clusters, `weight`,
-  `minlen`, `constraint`, ports, `lhead`/`ltail`, `splines`, `size`, numeric `ratio`.
+  `minlen`, `constraint`, ports, `lhead`/`ltail`, `splines`, `size`, `ratio` as a number or `fill`.
 - Common shapes, records, `polygon` with `sides`; the usual arrowheads and their combinations.
 - HTML-like labels made of tables, `BR`, `B`, `I`, `U` and `FONT`.
 - Colours, fonts, `style`, `penwidth`, links and tooltips.

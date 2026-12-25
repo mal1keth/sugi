@@ -269,15 +269,9 @@ pub fn draw(s: &Scene, l: &Layout, out: &mut String) {
     if let Some(t) = &s.label {
         title(out, &root, t, [0.0, 0.0, l.size.0, l.size.1], root.get(K::labelloc) == Some("t"));
     }
-    for i in 0..s.clusters.len() {
-        cluster(s, l, i, out);
-    }
-    for i in 0..s.nodes.len() {
-        node(s, l.nodes[i], i, out);
-    }
-    for i in 0..s.g.edges.len() {
-        draw_edge(s, l, i, out);
-    }
+    (0..s.clusters.len()).for_each(|i| cluster(s, l, i, out));
+    (0..s.nodes.len()).for_each(|i| node(s, l, i, out));
+    (0..s.g.edges.len()).for_each(|i| draw_edge(s, l, i, out));
     out.push_str("</g>\n</svg>\n");
 }
 
@@ -303,8 +297,8 @@ fn cluster(s: &Scene, l: &Layout, i: usize, out: &mut String) {
     });
 }
 
-fn node(s: &Scene, at: Pt, i: usize, out: &mut String) {
-    let (art, name) = (&s.nodes[i], &*s.g.nodes[i].name);
+fn node(s: &Scene, l: &Layout, i: usize, out: &mut String) {
+    let (art, name, at) = (&s.nodes[i], &*s.g.nodes[i].name, l.nodes[i]);
     let a = Attrs::new(&s.g.nodes[i].attrs);
     group(out, ("node", i), name, &a, &[('N', name), ('G', &s.g.subs[0].name)], |out, style| {
         let color = a.get(K::color);
