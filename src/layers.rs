@@ -12,19 +12,18 @@ pub fn halved(input: &Input) -> bool {
     input.edges.iter().any(|e| e.label.is_some() && e.tail != e.head)
 }
 
-/// An edge walked top to bottom.
-struct Down<'a> {
-    ends: (u32, u32),
-    ports: (&'a Port, &'a Port),
-}
-
-fn down<'a>(e: &'a EdgeIn, rank: &[i64]) -> Down<'a> {
+/// The ends of an edge and its ports, top to bottom.
+fn down(e: &EdgeIn, rank: &[i64]) -> ((u32, u32), [Port; 2]) {
     let (t, h) = (e.tail as u32, e.head as u32);
     if rank[e.tail] <= rank[e.head] {
-        Down { ends: (t, h), ports: (&e.tail_port, &e.head_port) }
+        ((t, h), [e.tail_port, e.head_port])
     } else {
-        Down { ends: (h, t), ports: (&e.head_port, &e.tail_port) }
+        ((h, t), [e.head_port, e.tail_port])
     }
+}
+
+fn link(upper: u32, lower: u32, weight: i64, count: u32) -> Link {
+    Link { upper, lower, weight, count, du: 0.0, dl: 0.0 }
 }
 
 /// Vertices `0..input.nodes.len()` are the nodes, in order.
@@ -71,16 +70,20 @@ pub fn build(input: &Input, rank: &[i64]) -> Layers {
 
     // Parallel edges end up next to each other, so they can share a path.
     let key = |i: u32| {
-        let Down { ends, ports: (a, b) } = down(&input.edges[i as usize], rank);
+        let (ends, [a, b]) = down(&input.edges[i as usize], rank);
         (ends, [a.at.0, a.at.1, b.at.0, b.at.1].map(f64::to_bits))
     };
     let mut edges: Vec<u32> = (0..input.edges.len() as u32).collect();
     edges.sort_by_cached_key(|&i| key(i));
 
+    // Long edges should be straight in the middle.
+    let nodes = input.nodes.len() as u32;
+    let pull = |a: u32, b: u32| [1, 2, 8][usize::from(a >= nodes) + usize::from(b >= nodes)];
+
     let mut last: Option<(u32, usize)> = None;
     for &i in &edges {
         let e = &input.edges[i as usize];
-        let Down { ends: (a, b), ports } = down(e, rank);
+        let ((a, b), ports) = down(e, rank);
         let (from, to) = (out.verts[a as usize].rank, out.verts[b as usize].rank);
         if a == b {
             out.verts[a as usize].right += input.nodesep + e.label.map_or(0.0, |l| l.0);
@@ -92,19 +95,9 @@ pub fn build(input: &Input, rank: &[i64]) -> Layers {
             out.paths[i as usize] = vec![a, b];
             if let Some((w, _)) = e.label {
                 let v = out.verts.len() as u32;
-                let kind = Kind::Label(i);
-                let rank = layer(label_rank(e));
+                let (kind, rank) = (Kind::Label(i), layer(label_rank(e)));
                 out.verts.push(Vertex { kind, rank, left: w / 2.0, right: w / 2.0, cluster });
-                for lower in [a, b] {
-                    out.links.push(Link {
-                        upper: v,
-                        lower,
-                        weight: e.weight,
-                        count: 1,
-                        du: 0.0,
-                        dl: 0.0,
-                    });
-                }
+                out.links.extend([a, b].map(|lower| link(v, lower, e.weight, 1)));
             }
             continue;
         }
@@ -113,7 +106,7 @@ pub fn build(input: &Input, rank: &[i64]) -> Layers {
             && key(i) == key(j)
         {
             for l in &mut out.links[first..] {
-                l.weight += e.weight * pull(l, input.nodes.len());
+                l.weight += e.weight * pull(l.upper, l.lower);
                 l.count += 1;
             }
             out.paths[i as usize] = out.paths[j as usize].clone();
@@ -132,18 +125,9 @@ pub fn build(input: &Input, rank: &[i64]) -> Layers {
             out.verts.push(Vertex { kind, rank: r, left: BEND, right, cluster });
         }
         path.push(b);
-        for (k, w) in path.windows(2).enumerate() {
-            let mut link =
-                Link { upper: w[0], lower: w[1], weight: e.weight, count: 1, du: 0.0, dl: 0.0 };
-            link.weight *= pull(&link, input.nodes.len());
-            if k == 0 {
-                link.du = ports.0.at.0;
-            }
-            if k + 2 == path.len() {
-                link.dl = ports.1.at.0;
-            }
-            out.links.push(link);
-        }
+        out.links.extend(path.windows(2).map(|w| link(w[0], w[1], e.weight * pull(w[0], w[1]), 1)));
+        out.links[first].du = ports[0].at.0;
+        out.links.last_mut().unwrap().dl = ports[1].at.0;
         out.paths[i as usize] = path;
         last = (!labelled(e)).then_some((i, first));
     }
@@ -154,15 +138,6 @@ pub fn build(input: &Input, rank: &[i64]) -> Layers {
         out.ranks[vert.rank as usize].push(v as u32);
     }
     out
-}
-
-/// Long edges should be straight in the middle: 1, 2 or 8 for zero, one or two bends.
-fn pull(l: &Link, nodes: usize) -> i64 {
-    match (l.upper as usize >= nodes, l.lower as usize >= nodes) {
-        (false, false) => 1,
-        (true, true) => 8,
-        _ => 2,
-    }
 }
 
 /// Gives every cluster a vertex on each layer between its first and last.
@@ -183,14 +158,7 @@ fn add_spines(input: &Input, out: &mut Layers) {
             for rank in next..lo {
                 let v = out.verts.len() as u32;
                 if rank > next {
-                    out.links.push(Link {
-                        upper: v - 1,
-                        lower: v,
-                        weight: SPINE,
-                        count: 0,
-                        du: 0.0,
-                        dl: 0.0,
-                    });
+                    out.links.push(link(v - 1, v, SPINE, 0));
                 }
                 let (kind, cluster) = (Kind::Spine(c as u32), Some(c as u32));
                 out.verts.push(Vertex { kind, rank, left: BEND, right: BEND, cluster });
