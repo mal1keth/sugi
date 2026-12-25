@@ -43,7 +43,10 @@ pub fn layout(input: &Input, laps: &mut Laps) -> Layout {
     if laps.on {
         eprintln!("crossings {}", order::crossings(&layers));
     }
-    let at = position::place(input, &layers);
+    let mut at = position::place(input, &layers);
+    if let Some(ratio) = input.ratio {
+        at.stretch(ratio);
+    }
     laps.end("position");
     let (edges, labels) = route::route(input, &layers, &at);
     laps.end("route");

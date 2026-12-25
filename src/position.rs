@@ -21,6 +21,29 @@ pub struct Coords {
     pub bands: Vec<Span>,
 }
 
+impl Coords {
+    /// Moves everything apart across or down, before edges are routed, until the drawing is
+    /// `ratio` times as high as wide.
+    pub fn stretch(&mut self, ratio: f64) {
+        let k = ratio * self.size.0 / self.size.1;
+        if !k.is_finite() || k <= 0.0 {
+            return;
+        }
+        let (sx, sy) = (f64::max(1.0, 1.0 / k), f64::max(1.0, k));
+        let scale = |p: &mut Pt| *p = (p.0 * sx, p.1 * sy);
+        self.verts.iter_mut().for_each(scale);
+        self.clusters.iter_mut().for_each(|(p, q)| {
+            scale(p);
+            scale(q);
+        });
+        scale(&mut self.size);
+        for band in &mut self.bands {
+            let move_by = (band.0 + band.1) / 2.0 * (sy - 1.0);
+            *band = (band.0 + move_by, band.1 + move_by);
+        }
+    }
+}
+
 /// Pull between the borders of a cluster, against link weights.
 const CLUSTER_WEIGHT: i64 = 128;
 /// Least vertical room between layers and between cluster boxes.
@@ -270,7 +293,7 @@ fn improve(
     let mut moving: Vec<u32> = (0..x.len() as u32).filter(leads).collect();
     // Slice `s` holds the halves `s` and `s + 1`.
     let mut half = moving.len().max(1);
-    if half > size {
+    if moving.len() > size {
         moving.sort_unstable_by_key(|&v| (x[v as usize] + base[v as usize], v));
         half = size / 2;
     }

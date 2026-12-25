@@ -67,6 +67,8 @@ pub struct Input {
     pub nodesep: f64,
     pub ranksep: f64,
     pub splines: Splines,
+    /// Height over width to stretch the drawing to.
+    pub ratio: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]

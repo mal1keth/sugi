@@ -92,6 +92,10 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
     let rankdir = root.get(K::rankdir).unwrap_or("TB");
     let dir =
         Dir { sideways: matches!(rankdir, "LR" | "RL"), back: matches!(rankdir, "BT" | "RL") };
+    let ratio = match root.get(K::ratio) {
+        Some("fill") => limit(&root).map(|(w, h, _)| h / w),
+        _ => root.num(K::ratio),
+    };
     let inches = |k, default: f64| root.num(k).unwrap_or(default).clamp(0.0, 1e4) * 72.0;
     let nodes: Vec<_> = g.nodes.iter().map(|n| node(g, n, dir)).collect();
     // Either way up, as `rankdir` may turn the node.
@@ -112,6 +116,7 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
             Some("ortho") => Splines::Ortho,
             _ => Splines::Curved,
         },
+        ratio: ratio.map(|r| if dir.sideways { 1.0 / r } else { r }),
         ..Input::default()
     };
     let mut edge_labels = Vec::with_capacity(g.edges.len());
@@ -262,22 +267,12 @@ fn add_subgraphs<'g>(
 }
 
 impl Scene<'_> {
-    /// Moves a layout to output coordinates (y down, origin at the top left), applies `ratio` and
-    /// makes room for the graph label.
+    /// Moves a layout to output coordinates (y down, origin at the top left) and makes room for
+    /// the graph label.
     pub fn finish(&self, l: &mut Layout) {
         let root = self.g.attrs(self.g.subs[0].attrs);
         let depth = l.size.1;
-        let (w, h) = self.dir.swap(l.size);
-        let ratio = match root.get(K::ratio) {
-            Some("fill") => limit(&root).map(|(w, h, _)| h / w),
-            _ => root.num(K::ratio),
-        };
-        let mut stretch = (1.0, 1.0);
-        if let Some(r) = ratio.filter(|r| *r > 0.0 && w > 0.0 && h > 0.0) {
-            let k = r * w / h;
-            stretch = (f64::max(1.0, 1.0 / k), f64::max(1.0, k));
-        }
-        l.size = (w * stretch.0, h * stretch.1);
+        l.size = self.dir.swap(l.size);
         let mut shift = (0.0, 0.0);
         if let Some(t) = &self.label {
             shift.0 = ((t.size().0 + 16.0 - l.size.0) / 2.0).max(0.0);
@@ -289,7 +284,7 @@ impl Scene<'_> {
         }
         let out = |p: &mut Pt| {
             let (x, y) = self.dir.swap((p.0, if self.dir.back { depth - p.1 } else { p.1 }));
-            *p = (x * stretch.0 + shift.0, y * stretch.1 + shift.1);
+            *p = (x + shift.0, y + shift.1);
         };
         l.nodes.iter_mut().for_each(out);
         l.edges.iter_mut().flatten().for_each(out);
