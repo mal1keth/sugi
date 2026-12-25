@@ -136,7 +136,7 @@ fn heights(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>, Vec<Span>) {
 /// Sweeps over all rows for a first guess.
 const ROUNDS: usize = 16;
 /// Largest problem that is solved exactly.
-const EXACT: usize = 4_000;
+const EXACT: usize = 50_000;
 
 /// Centre of each vertex, and the left and right border of each cluster.
 ///
@@ -169,7 +169,7 @@ fn columns(input: &Input, layers: &Layers) -> (Vec<f64>, Vec<Span>) {
         x = solve(n, &arcs, Some(&x));
     }
     sweeper.balance(&mut x);
-    let borders = x[verts..].chunks_exact(2).map(|b| (b[0] as f64, b[1] as f64)).collect();
+    let borders = x[verts..].as_chunks().0.iter().map(|&[l, r]| (l as f64, r as f64)).collect();
     (var.iter().map(|&v| x[v as usize] as f64).collect(), borders)
 }
 
