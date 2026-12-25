@@ -82,6 +82,8 @@ fn optimum(n: usize, arcs: &[Arc], start: Option<&[i64]>) -> Tree {
     let block = |a: &Arc| ((a.u as u64 | ((1u64 << level(a)) - 1)), level(a));
     let mut arcs: Vec<Arc> = arcs.iter().filter(|a| a.u != a.v).copied().collect();
     arcs.sort_by_key(block);
+    // Beyond any sum of penalties, yet safe to add to.
+    arcs.iter_mut().filter(|a| a.under >= HARD).for_each(|a| a.under = i64::MAX / 4);
     let mut t = Tree {
         flow: vec![0; arcs.len()],
         arcs,
