@@ -436,3 +436,45 @@ impl<'g> Field<'g> {
         self.kids.iter().find_map(|k| k.find(port))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse;
+
+    #[test]
+    fn records() {
+        let g = &parse("graph { a [margin=0] }", &[]).unwrap()[0];
+        let a = g.attrs(g.nodes[0].attrs);
+        let font = Font { name: "Courier", size: 10.0, ..Font::new(&a) };
+        let field = |s| Field::parse(s, font, &|_| None, &a, true);
+        let mut f = field(r"<a>x\|y | {<b> 1|{2|<c>\{}}").unwrap();
+        assert_eq!(f.size(), (30.0, 24.0));
+        f.place([0.0, 0.0, 34.0, 24.0], true);
+        assert_eq!(f.find("a"), Some([0.0, 0.0, 20.0, 24.0]));
+        assert_eq!(f.find("b"), Some([20.0, 0.0, 34.0, 12.0]));
+        assert_eq!(f.find("c"), Some([27.0, 12.0, 34.0, 24.0]));
+        assert!(field("{a|b").is_none() && field("a}").is_none() && field("<p").is_none());
+    }
+
+    #[test]
+    fn clipping() {
+        let mut c = vec![(0.0, 0.0), (0.0, 30.0), (0.0, 60.0), (0.0, 90.0)];
+        clip(&mut c, false, |p| p.1 > 60.0);
+        clip(&mut c, true, |p| p.1 < 15.0);
+        assert!((c[0].1 - 15.0).abs() < 0.1 && (c[3].1 - 60.0).abs() < 0.1);
+        let before = c.clone();
+        clip(&mut c, false, |_| true);
+        assert_eq!(c, before);
+    }
+
+    #[test]
+    fn arrows() {
+        let a = Arrow::new("odotnormal");
+        assert_eq!(a.len(), 18.0);
+        assert_eq!(a.marks((0.0, 0.0), (0.0, -9.0), 1.0)[0], Mark::Dot((0.0, -4.0), 4.0, false));
+        for odd in ["", "o", "lll", "zz", "normalé", "none"] {
+            assert!(Arrow::new(odd).marks((0.0, 0.0), (0.0, 0.0), 1.0).len() < 2);
+        }
+    }
+}

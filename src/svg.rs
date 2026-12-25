@@ -9,21 +9,28 @@ use crate::{
 };
 use std::{borrow::Cow, fmt::Write};
 
-/// Appends `x` with at most two decimals.
+/// Appends `x` with at most two decimals. By hand, as `write!` takes most of the time otherwise.
 fn num(out: &mut String, x: f64) {
     let n = (x * 100.0).round() as i64;
-    let a = n.unsigned_abs();
+    let mut a = n.unsigned_abs();
+    let mut digits = [b'0'; 24];
+    let mut at = digits.len();
+    let mut places = 0;
+    while places < 3 || a > 0 {
+        if places == 2 {
+            at -= 1;
+            digits[at] = b'.';
+        }
+        at -= 1;
+        digits[at] = b'0' + (a % 10) as u8;
+        a /= 10;
+        places += 1;
+    }
     if n < 0 {
         out.push('-');
     }
-    let _ = write!(out, "{}", a / 100);
-    if !a.is_multiple_of(100) {
-        out.push('.');
-        out.push((b'0' + (a / 10 % 10) as u8) as char);
-        if !a.is_multiple_of(10) {
-            out.push((b'0' + (a % 10) as u8) as char);
-        }
-    }
+    let text = std::str::from_utf8(&digits[at..]).unwrap_or("0");
+    out.push_str(text.trim_end_matches('0').trim_end_matches('.'));
 }
 
 fn pt(out: &mut String, p: Pt) {
@@ -34,7 +41,9 @@ fn pt(out: &mut String, p: Pt) {
 
 /// Appends ` name="x"`.
 fn attr(out: &mut String, name: &str, x: f64) {
-    let _ = write!(out, " {name}=\"");
+    out.push(' ');
+    out.push_str(name);
+    out.push_str("=\"");
     num(out, x);
     out.push('"');
 }
@@ -59,6 +68,8 @@ fn escape(out: &mut String, s: &str) {
 pub fn paint(out: &mut String, name: &str, color: &str) {
     let c = color.split(':').next().unwrap_or("");
     let c = c.split(';').next().unwrap_or("").trim();
+    // `/scheme/name`.
+    let c = c.rsplit('/').next().unwrap_or("");
     let mut opacity = None;
     let mut c = Cow::Borrowed(c);
     let numbers: Vec<f64> = c.split([' ', ',']).filter_map(|x| x.parse().ok()).collect();
@@ -67,8 +78,6 @@ pub fn paint(out: &mut String, name: &str, color: &str) {
         c = c[..7].to_string().into();
     } else if let [h, s, v] = numbers[..] {
         c = hsv(h, s, v).into();
-    } else if let Some(scheme) = c.strip_prefix('/') {
-        c = scheme.rsplit('/').next().unwrap_or("").to_string().into();
     } else if c == "transparent" {
         c = "none".into();
     } else if c.ends_with(|x: char| x.is_ascii_digit()) && !c.starts_with('#') {
@@ -510,4 +519,28 @@ fn draw_edge(s: &Scene, l: &Layout, i: usize, out: &mut String) {
 
 fn end_label<'g>(a: &Attrs<'g>, key: K, names: Names) -> Option<Text<'g>> {
     Some(Text::new(a.get(key)?, crate::text::Font::new(a), names))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_and_colors() {
+        let show = |f: &dyn Fn(&mut String)| {
+            let mut s = String::new();
+            f(&mut s);
+            s
+        };
+        let numbers = [0.0, -0.001, 100.0, -1.5, 0.05, 12.345, 1e6].map(|x| show(&|s| num(s, x)));
+        assert_eq!(numbers, ["0", "0", "100", "-1.5", "0.05", "12.35", "1000000"]);
+        for (color, want) in [
+            ("#11223380:red", " fill=\"#112233\" fill-opacity=\"0.502\""),
+            ("0.5 1.0 1.0", " fill=\"#00ffff\""),
+            ("gray50", " fill=\"#7f7f7f\""),
+            ("/x11/red3", " fill=\"red\""),
+        ] {
+            assert_eq!(show(&|s| paint(s, "fill", color)), want);
+        }
+    }
 }

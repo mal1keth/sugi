@@ -750,4 +750,36 @@ mod tests {
         assert_eq!(g.subs[2].nodes.len(), 3);
         assert_eq!(g.attrs(g.edges[2].attrs).get(K::headport), Some("p:ne"));
     }
+
+    #[test]
+    fn scopes() {
+        let g = one(
+            "digraph { node [shape=box]; a; subgraph s { graph [x=1]; node [shape=circle color=red]; b; a }
+             c; node [shape=\"\"]; d; a [color=blue] edge [w=1]; a -> b [w=2]; a -> c }",
+        );
+        let get = |n: usize, k| g.attrs(g.nodes[n].attrs).get(k);
+        assert_eq!([0, 1, 2, 3].map(|n| get(n, K::shape)), [Some("box"), Some("circle"), Some("box"), None]);
+        assert_eq!([0, 1, 2].map(|n| get(n, K::color)), [Some("blue"), Some("red"), None]);
+        let first = |e: &Edge| g.all_attrs(e.attrs).next().map(|a| a.1.text.to_string());
+        assert_eq!(g.edges.iter().map(first).collect::<Vec<_>>(), [Some("2".into()), Some("1".into())]);
+        assert_eq!(g.subs[1].nodes, [1, 0]);
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        for (src, want) in [
+            ("digraph {\n a -- b }", "line 2: '--' in a digraph near '-- b }'"),
+            ("digraph {\n\n a [x=] }", "line 3: syntax error near '] }'"),
+            ("graph { a", "line 1: syntax error at end of input"),
+            ("graph {\n \"a\n }", "line 2: unterminated string near '\"a'"),
+            ("x", "line 1: expected 'graph' or 'digraph' near 'x'"),
+        ] {
+            assert_eq!(parse(src, &[]).err().as_deref(), Some(want));
+        }
+        let deep = "digraph {".to_string() + &"{".repeat(200_000);
+        assert!(parse(&deep, &[]).is_err());
+        for (i, _) in "strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }".char_indices() {
+            let _ = parse(&"strict graph g { a:b:c -- {d; e} [f=\"\\\"\" + \"h\"] /* i */ <j> }"[..i], &[]);
+        }
+    }
 }

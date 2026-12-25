@@ -217,3 +217,38 @@ fn attrs(out: &mut String, g: &Graph, head: u32, new: &[(&str, String)]) {
     }
     out.push_str("];\n");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse::parse, scene::build};
+
+    #[test]
+    fn formats() {
+        let src = "digraph{rankdir=BT; subgraph cluster_x{a} a->\"b c\"[label=l style=bold]; \"b c\"[shape=box]}";
+        let graphs = parse(src, &[]).unwrap();
+        let s = build(&graphs[0]);
+        let mut l = Layout {
+            nodes: vec![(27.0, 18.0), (27.0, 126.0)],
+            edges: vec![vec![(27.0, 18.0), (27.0, 54.0), (27.0, 90.0), (27.0, 126.0)]],
+            labels: vec![Some((36.0, 72.0))],
+            clusters: vec![((0.0, 0.0), (54.0, 36.0))],
+            size: (54.0, 144.0),
+        };
+        s.finish(&mut l);
+        let mut out = String::new();
+        plain(&s, &l, &mut out);
+        let want = "graph 1 0.75 2\n\
+            node a 0.375 0.25 0.75 0.5 a solid ellipse black lightgrey\n\
+            node \"b c\" 0.375 1.75 0.75 0.5 \"b c\" solid box black lightgrey\n\
+            edge a \"b c\" 4 0.375 0.5 0.375 0.78704 0.375 1.0741 0.375 1.3611 l 0.5 1 bold black\n\
+            stop\n";
+        assert_eq!(out, want);
+
+        out.clear();
+        dot(&s, &l, &mut out);
+        assert!(out.contains("e,27,108 27,36"), "{out}");
+        assert!(out.contains("bb=\"0,0,54,36\""), "{out}");
+        assert_eq!(parse(&out, &[]).unwrap()[0].nodes.len(), 2);
+    }
+}
