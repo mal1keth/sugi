@@ -169,8 +169,8 @@ impl View {
                 *climb = input.clusters[k as usize].parent.map(|p| p as u32);
             }
             last = vert.cluster;
-            let mut see =
-                |x: f64| *if side == 0 { &mut self.free[v].0 } else { &mut self.free[v].1 } = s * x;
+            let free = &mut self.free[v];
+            let mut see = |x: f64| *if side == 0 { &mut free.0 } else { &mut free.1 } = s * x;
             self.near[side][v] = stack.last().copied().unwrap_or(OPEN);
             match vert.kind {
                 Kind::Spine(_) => continue,
@@ -647,13 +647,12 @@ mod tests {
             let (curves, _) = route(&input, &layers, &at);
             for (e, (edge, curve)) in input.edges.iter().zip(&curves).enumerate() {
                 assert_eq!(curve.len() % 3, 1, "seed {seed} edge {e}");
-                for (v, port, p) in [
-                    (edge.tail, &edge.tail_port, curve[0]),
-                    (edge.head, &edge.head_port, curve[curve.len() - 1]),
-                ] {
+                let at_port = |v: usize, port: &Port, p: Pt| {
                     let c = at.verts[v];
                     assert_eq!((c.0 + port.at.0, c.1 + port.at.1), p, "seed {seed} edge {e}");
-                }
+                };
+                at_port(edge.tail, &edge.tail_port, curve[0]);
+                at_port(edge.head, &edge.head_port, curve[curve.len() - 1]);
                 if input.splines == Splines::Line {
                     continue;
                 }
@@ -662,25 +661,13 @@ mod tests {
                         assert!(p.0.is_finite() && p.1.is_finite());
                         for (n, &(w, h)) in input.nodes.iter().enumerate() {
                             let c = at.verts[n];
-                            let (dx, dy) = ((p.0 - c.0) / w * 2.0, (p.1 - c.1) / h * 2.0);
-                            let inside = if input.round[n] {
-                                dx * dx + dy * dy < 1.0
-                            } else {
-                                dx.abs() < 1.0 && dy.abs() < 1.0
+                            let (dx, dy) = ((p.0 - c.0).abs() * 2.0, (p.1 - c.1).abs() * 2.0);
+                            let inside = match input.round[n] {
+                                true => (dx * h).hypot(dy * w) < w * h,
+                                false => dx < w && dy < h,
                             };
                             let own = n == edge.tail || n == edge.head;
-                            assert!(
-                                own || !inside,
-                                "seed {seed} edge {e} hits {n} {edge:?} {curve:?} at {:?} node {c:?} {w} {h}",
-                                layers.paths[e]
-                                    .iter()
-                                    .map(|&v| (
-                                        layers.verts[v as usize].kind,
-                                        at.verts[v as usize],
-                                        at.bands[layers.verts[v as usize].rank as usize]
-                                    ))
-                                    .collect::<Vec<_>>()
-                            );
+                            assert!(own || !inside, "seed {seed} edge {e} {edge:?} hits {n}");
                         }
                     }
                 }

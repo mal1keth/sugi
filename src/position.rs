@@ -748,7 +748,7 @@ pub mod tests {
         });
         let edges = edges.collect();
         let input = Input {
-            nodes: (0..n).map(|_| (10.0 + below(80) as f64, 10.0 + below(60) as f64)).collect(),
+            nodes: (0..n).map(|_| (below(90) as f64, below(70) as f64)).collect(),
             round: (0..n).map(|_| below(2) == 0).collect(),
             cluster_of: (0..n).map(|_| below(clusters + 1).checked_sub(1)).collect(),
             edges,
