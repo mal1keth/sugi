@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Times this repo's dot, scores its drawings and compares both with Graphviz.
 
-usage: run.py [--ref] [graph.gv ...]      (default: every graph in the data directory)
+usage: run.py [--ref | --fair] [graph.gv ...]      (default: every graph in the data directory)
 
---ref first makes missing Graphviz results, one at a time. Environment:
+--ref first makes missing Graphviz results. --fair times Graphviz again right after ours, so that both
+see the same machine, and takes the best of three of anything under 5 s. All limits and
+times are CPU time, so other jobs on the machine do not cause failures. Environment:
 DOT_BENCH  data directory, see fetch.sh (~/dot-bench); Graphviz results are kept in its ref/
 DOT_REF    Graphviz dot ($DOT_BENCH/gv/bin/dot if there, else dot)
 DOT_BIN    binary to test (target/release/dot, built first)
@@ -74,12 +76,12 @@ def show(v, digits=2):
 
 def main():
     args = sys.argv[1:]
-    make_ref = "--ref" in args
-    graphs = [a for a in args if a != "--ref"]
+    make_ref, fair = "--ref" in args, "--fair" in args
+    graphs = [a for a in args if not a.startswith("--")]
     graphs = graphs or glob.glob(f"{DATA}/graphs/*.gv") + glob.glob(f"{DATA}/gen/*.gv")
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(f"{DATA}/ref", exist_ok=True)
-    subprocess.run(["cargo", "build", "-q", "-j2", "--release", "--bins", "--example", "score"],
+    subprocess.run(["cargo", "build", "-q", "-j1", "--release", "--bins", "--example", "score"],
                    cwd=REPO, check=True)
     times = ref_times()
     rows, losses = [], []
@@ -100,6 +102,12 @@ def main():
             os.remove(out)
         user, _, mb, ok = run(BIN, graph, out)
         ref_user, ref_ok = times.get(name, (None, False))
+        if fair and ok and ref_ok:
+            again = f"{OUT}/ref.plain"
+            ref_user = run(REF, graph, again)[0]
+            for _ in range(2):
+                user = min(user, run(BIN, graph, out)[0]) if user < 5 else user
+                ref_user = min(ref_user, run(REF, graph, again)[0]) if ref_user < 5 else ref_user
         ours, theirs = score(out) if ok else None, score(ref) if ref_ok else None
         row = {"graph": name, "ok": ok, "user": user, "mb": mb, "ref_user": ref_user,
                "ref_ok": ref_ok, "speedup": ref_user / max(user, 0.001) if ok and ref_user else None}
