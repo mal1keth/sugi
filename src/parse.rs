@@ -106,9 +106,10 @@ impl<'g> Attrs<'g> {
     pub fn num(&self, k: K) -> Option<f64> {
         number(self.get(k)?.split_whitespace().next()?)
     }
-    /// `x,y`, or one number for both.
+    /// `x,y` or one number for both, not negative.
     pub fn pair(&self, k: K) -> Option<(f64, f64)> {
-        let mut parts = self.get(k)?.trim_end_matches('!').split(',').map(number);
+        let size = |s| number(s).map(|x| x.clamp(0.0, 1e5));
+        let mut parts = self.get(k)?.trim_end_matches('!').split(',').map(size);
         let x = parts.next()??;
         Some((x, parts.next().flatten().unwrap_or(x)))
     }

@@ -23,10 +23,9 @@ pub struct Table<'g> {
 
 struct Cell<'g> {
     frame: Frame<'g>,
-    row: usize,
-    col: usize,
-    rowspan: usize,
-    colspan: usize,
+    /// First column and row, and how many.
+    across: (usize, usize),
+    down: (usize, usize),
     /// Border plus padding.
     inset: f64,
     /// Where the content goes across and down, from -1 to 1.
@@ -198,10 +197,8 @@ fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<
                 let frame = c.frame(frame.color, t.num("cellborder").unwrap_or(frame.border));
                 let padding = c.num("cellpadding").or(t.num("cellpadding")).unwrap_or(2.0);
                 cells.push(Cell {
-                    row: row - 1,
-                    col,
-                    rowspan,
-                    colspan,
+                    across: (col, colspan),
+                    down: (row - 1, rowspan),
                     inset: frame.border + padding,
                     align: (c.align("align"), c.align("valign")),
                     content: content(s, font, depth),
@@ -216,17 +213,17 @@ fn table<'g>(s: &mut &'g str, t: &Tag<'g>, font: Font<'g>, depth: u32) -> Table<
         let (w, h) = c.content.size();
         ((w + 2.0 * c.inset).max(c.frame.min.0), (h + 2.0 * c.inset).max(c.frame.min.1))
     };
-    let cols = tracks(cells.iter().map(|c| (c.col, c.colspan, size(c).0)), spacing);
-    let rows = tracks(cells.iter().map(|c| (c.row, c.rowspan, size(c).1)), spacing);
+    let cols = tracks(cells.iter().map(|c| (c.across, size(c).0)), spacing);
+    let rows = tracks(cells.iter().map(|c| (c.down, size(c).1)), spacing);
     Table { frame, cells, cols, rows, spacing }
 }
 
-/// Sizes of columns or rows that hold cells of (start, span, size).
-fn tracks(cells: impl Iterator<Item = (usize, usize, f64)>, spacing: f64) -> Vec<f64> {
+/// Sizes of columns or rows that hold cells of ((start, span), size).
+fn tracks(cells: impl Iterator<Item = ((usize, usize), f64)>, spacing: f64) -> Vec<f64> {
     let mut cells: Vec<_> = cells.collect();
-    cells.sort_by_key(|c| c.1);
-    let mut out = vec![0.0; cells.iter().map(|c| c.0 + c.1).max().unwrap_or(0)];
-    for (start, span, size) in cells {
+    cells.sort_by_key(|c| c.0.1);
+    let mut out = vec![0.0; cells.iter().map(|c| c.0.0 + c.0.1).max().unwrap_or(0)];
+    for ((start, span), size) in cells {
         let part = &mut out[start..start + span];
         let have = part.iter().sum::<f64>() + spacing * (span - 1) as f64;
         let more = (size - have).max(0.0) / span as f64;
@@ -271,8 +268,9 @@ impl<'g> Html<'g> {
         };
         let (xs, ys) = (starts(rect[0], rect[2], &t.cols), starts(rect[1], rect[3], &t.rows));
         for c in &mut t.cells {
-            let (r, b) = (xs[c.col + c.colspan] - t.spacing, ys[c.row + c.rowspan] - t.spacing);
-            let (l, t, i) = (xs[c.col], ys[c.row], c.inset);
+            let ends =
+                |starts: &[f64], (i, n): (usize, usize)| (starts[i], starts[i + n] - t.spacing);
+            let ((l, r), (t, b), i) = (ends(&xs, c.across), ends(&ys, c.down), c.inset);
             c.frame.rect = [l, t, r, b];
             c.content.place([l + i, t + i, r - i, b - i]);
         }

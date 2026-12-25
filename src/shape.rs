@@ -142,6 +142,14 @@ impl Shape {
         }
     }
 
+    /// See `Input::round`. Either way up, as `rankdir` may turn the shape.
+    pub fn round(&self) -> bool {
+        [(0.3, 0.4), (0.4, 0.3)].iter().all(|&(x, y)| {
+            let corners = [(x, y), (-x, y), (x, -y), (-x, -y)];
+            corners.iter().all(|&p| !self.contains((1.0, 1.0), p))
+        })
+    }
+
     /// Where a ray from the centre leaves the shape.
     pub fn border(&self, size: Pt, dir: Pt) -> Pt {
         let at = |t: f64| (dir.0 * size.0 * t, dir.1 * size.1 * t);
@@ -149,15 +157,9 @@ impl Shape {
     }
 }
 
-/// `margin` in points.
-pub fn margin(a: &Attrs) -> Option<Pt> {
-    let (x, y) = a.pair(K::margin)?;
-    Some((x.clamp(0.0, 1e5) * 72.0, y.clamp(0.0, 1e5) * 72.0))
-}
-
 /// Room left and right, above and below a node's label.
 fn label_margin(a: &Attrs) -> Pt {
-    margin(a).unwrap_or((8.0, 4.0))
+    a.pair(K::margin).map_or((8.0, 4.0), |(x, y)| (x * 72.0, y * 72.0))
 }
 
 /// The point between `yes` and `no` where `f` turns false.

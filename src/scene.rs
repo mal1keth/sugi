@@ -2,7 +2,7 @@
 use crate::{
     html::Html,
     parse::{Attrs, Edge, Graph, K, Node, Val},
-    shape::{Field, Form, Rect, Shape, margin},
+    shape::{Field, Form, Rect, Shape},
     text::{Font, Names, Text},
     types::*,
 };
@@ -98,15 +98,9 @@ pub fn build<'g>(g: &'g Graph<'g>) -> Scene<'g> {
     };
     let inches = |k, default: f64| root.num(k).unwrap_or(default).clamp(0.0, 1e4) * 72.0;
     let nodes: Vec<_> = g.nodes.iter().map(|n| node(g, n, dir)).collect();
-    // Either way up, as `rankdir` may turn the node.
-    let corners = [(0.3, 0.4), (0.4, 0.3)].map(|(x, y)| [(x, y), (-x, y), (x, -y), (-x, -y)]);
-    let round = |n: &NodeArt| {
-        let (w, h) = n.size;
-        corners.iter().flatten().all(|c| !n.shape.contains(n.size, (c.0 * w, c.1 * h)))
-    };
     let mut input = Input {
         nodes: nodes.iter().map(|n| dir.swap(n.size)).collect(),
-        round: nodes.iter().map(round).collect(),
+        round: nodes.iter().map(|n| n.shape.round()).collect(),
         nodesep: inches(K::nodesep, 0.25),
         ranksep: inches(K::ranksep, 0.5),
         splines: match root.val(K::splines).map(|v| &*v.text) {
@@ -244,7 +238,7 @@ fn add_subgraphs<'g>(
         }
         inside[i] = Some(c);
         let label = a.val(K::label).and_then(|v| Label::new(v, &a, &[('G', &sub.name)]));
-        let (mx, my) = margin(&a).map_or((8.0, 8.0), |m| (m.0 / 72.0, m.1 / 72.0));
+        let (mx, my) = a.pair(K::margin).unwrap_or((8.0, 8.0));
         let mut pad = [mx, my, mx, my];
         let mut min_width = 0.0;
         if let Some(t) = &label {
