@@ -113,6 +113,9 @@ impl Graph {
             ends.extend(mine.map(|e| (e.own_port, x[e.to as usize] + e.port, u64::from(e.count))));
             ends[first..].sort_unstable();
         }
+        if ends.is_sorted_by_key(|e| e.1) {
+            return 0;
+        }
         let (mut out, mut total, mut width) = (ends.clone(), 0, 1);
         while width < ends.len() {
             for (from, to) in ends.chunks(2 * width).zip(out.chunks_mut(2 * width)) {
@@ -413,13 +416,13 @@ impl Search {
                 chains = self.chains(verts.clone());
             }
             // First nearby, then further and further away.
-            let mut gain = self.relocate_all(&chains, Some(16 << (2 * round.min(5))), limit);
+            let mut gain = self.relocate_all(c, &chains, Some(16 << (2 * round.min(5))), limit);
             gain += self.settle(c, limit);
             if gain <= total / 32 {
                 if branches.is_empty() {
                     branches = self.branches(verts.clone());
                 }
-                gain += self.relocate_all(&branches, None, limit);
+                gain += self.relocate_all(c, &branches, None, limit);
                 gain += self.settle(c, limit);
             }
             total -= gain;
@@ -482,7 +485,38 @@ impl Search {
         let kids = self.kids(self.comps[c].rows.clone());
         self.kids[kids].copy_from_slice(saved);
         self.comps[c].rows.clone().for_each(|r| self.flatten(r));
-        self.verts(c).for_each(|v| self.mark(v as u32));
+        // Only what crosses something can get better.
+        for (v, crossed) in self.verts(c).zip(self.crossed(c)) {
+            if crossed || self.flats.iter().any(|f| firsts(f, v as u32).next().is_some()) {
+                self.mark(v as u32);
+            }
+        }
+    }
+
+    /// Which vertices of a component have an edge that crosses another.
+    fn crossed(&self, c: usize) -> Vec<bool> {
+        let start = self.verts(c).start;
+        let mut out = vec![false; self.verts(c).len()];
+        for row in &self.rows[self.comps[c].rows.clone()] {
+            for side in [UP, DOWN] {
+                let ends = self.order[row.verts.clone()].iter().filter_map(|&v| {
+                    let x = self.g.ends(side, v).iter().map(|e| self.x[e.to as usize] + e.port);
+                    Some((v as usize - start, x.clone().min()?, x.max()?))
+                });
+                let ends: Vec<_> = ends.collect();
+                // Something on the left ends further right, or the other way round.
+                let (mut left, mut right) = (0, NONE);
+                for &(v, first, last) in &ends {
+                    out[v] |= left > first;
+                    left = left.max(last);
+                }
+                for &(v, first, last) in ends.iter().rev() {
+                    out[v] |= right < last;
+                    right = right.min(first);
+                }
+            }
+        }
+        out
     }
 
     /// Makes `sift` look at a vertex and the groups around it.
@@ -638,13 +672,13 @@ impl Search {
             kids.iter_mut().filter(|k| keyed(k)).zip(sorted).for_each(|(k, s)| *k = s.1);
             if group.has_flats {
                 // Everything after the tails of its flat edges, unless they form a cycle.
-                let mut seen = HashSet::new();
-                let mut out = vec![];
+                kids.iter().enumerate().for_each(|(i, &k)| self.index[k as usize] = i as u32);
+                let (mut seen, mut out) = (vec![false; kids.len()], vec![]);
                 let mut stack: Vec<(u32, bool)> = kids.iter().rev().map(|&k| (k, false)).collect();
                 while let Some((k, done)) = stack.pop() {
                     if done {
                         out.push(k);
-                    } else if seen.insert(k) {
+                    } else if !replace(&mut seen[self.index[k as usize] as usize], true) {
                         stack.push((k, true));
                         stack.extend(firsts(&self.flats[1], k).map(|k| (k, false)));
                     }
@@ -861,10 +895,18 @@ impl Search {
         out
     }
 
-    fn relocate_all(&mut self, pieces: &[Vec<u32>], reach: Option<u32>, limit: u64) -> u64 {
+    /// Relocates all pieces that cross something. Returns the crossings saved.
+    fn relocate_all(
+        &mut self,
+        c: usize,
+        pieces: &[Vec<u32>],
+        reach: Option<u32>,
+        limit: u64,
+    ) -> u64 {
+        let (start, crossed) = (self.verts(c).start, self.crossed(c));
         let mut gain = 0;
         for piece in pieces {
-            if self.work < limit {
+            if self.work < limit && piece.iter().any(|&v| crossed[v as usize - start]) {
                 gain += self.relocate(piece, reach);
             }
         }
